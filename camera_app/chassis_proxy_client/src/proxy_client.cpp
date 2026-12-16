@@ -318,7 +318,11 @@ void ProxyClientNode::sendSyncRequest() {
 }
 
 void ProxyClientNode::syncResponseCb(const v1::TimesyncResponse& msg) {
-    const double client_recv = get_clock()->now().seconds();
+    // Use when the kernel received the response, not now: it may have waited in the socket buffer until
+    // this tick, and counting that wait as network delay would skew the midpoint by up to a tick. The
+    // stamp is on the system clock, so carry it over to the node clock by its age.
+    const std::chrono::duration<double> rx_age = std::chrono::system_clock::now() - udp_server_->lastReceiveTime();
+    const double client_recv = get_clock()->now().seconds() - std::max(rx_age.count(), 0.0);
 
     // Only trust responses to requests we sent recently, and only once each
     auto pending = std::find_if(pending_syncs_.begin(), pending_syncs_.end(),

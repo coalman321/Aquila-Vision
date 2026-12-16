@@ -2,6 +2,7 @@
 
 #include <netinet/in.h>
 
+#include <chrono>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -36,6 +37,12 @@ class UdpServer {
     /// Throws std::system_error if the socket read itself fails.
     ReceiveResult processPackets();
 
+    /// When the kernel received the packet most recently read by processPackets(), on the system
+    /// (realtime) clock. Valid inside a handler. Comes from SO_TIMESTAMPNS, so it does not include the
+    /// time the packet waited in the socket buffer; falls back to the read time where the kernel gives no
+    /// stamp.
+    std::chrono::system_clock::time_point lastReceiveTime() const { return last_receive_time_; }
+
     void registerHandler(v1::Envelope::PayloadCase payload, handler_t handler);
 
     /// Stamps the envelope with our protocol version and sends it to the remote address
@@ -52,5 +59,7 @@ class UdpServer {
     std::unordered_map<int, handler_t> handlers_;  ///< payload case to handler
 
     int socket_fd_ = -1;  ///< file descriptor for the socket
+
+    std::chrono::system_clock::time_point last_receive_time_{};  ///< See lastReceiveTime()
 };
 }  // namespace proxy_client

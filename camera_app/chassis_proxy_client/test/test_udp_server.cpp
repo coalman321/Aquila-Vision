@@ -108,6 +108,28 @@ TEST_F(UdpServerTest, DropsOtherProtocolVersions) {
     EXPECT_FALSE(called);
 }
 
+TEST_F(UdpServerTest, StampsPacketsWhenTheyArriveNotWhenRead) {
+    std::optional<std::chrono::system_clock::time_point> stamp_in_handler;
+    coproc_->registerHandler(v1::Envelope::kMatchInfo,
+                             [&](const v1::Envelope&) { stamp_in_handler = coproc_->lastReceiveTime(); });
+
+    const auto sent_at = std::chrono::system_clock::now();
+    v1::Envelope envelope;
+    envelope.mutable_match_info()->set_match_num(1);
+    robot_->send(envelope);
+
+    // Leave it in the socket buffer, as it would wait for the next tick
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto read_at = std::chrono::system_clock::now();
+    ASSERT_EQ(coproc_->processPackets(), ReceiveResult::DISPATCHED);
+
+    ASSERT_TRUE(stamp_in_handler.has_value());
+    EXPECT_GE(*stamp_in_handler, sent_at - std::chrono::milliseconds(1));
+    // Arrival on loopback is well under the wait; the read-time fallback would land after read_at
+    EXPECT_LT(*stamp_in_handler, read_at - std::chrono::milliseconds(50));
+    EXPECT_EQ(coproc_->lastReceiveTime(), *stamp_in_handler);
+}
+
 TEST_F(UdpServerTest, DropsMalformedPackets) {
     // The legacy hand-rolled MatchInfo framing: msg id 50, then raw bytes
     sendRaw(std::string("\x32\x2a\x05\x02\x00\x04MOKC", 10), kPortB);

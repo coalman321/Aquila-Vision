@@ -2,9 +2,11 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <system_error>
 
@@ -13,6 +15,25 @@ namespace proxy_client {
 namespace {
 // Largest datagram we accept; envelopes are far smaller than one Ethernet frame
 constexpr size_t kMaxPacketSize = 1500;
+
+// Linux gives nanosecond receive stamps; other platforms (macOS builds) only microsecond ones
+#ifdef SO_TIMESTAMPNS
+constexpr int RX_TIMESTAMP_OPTION = SO_TIMESTAMPNS;
+constexpr int RX_TIMESTAMP_CMSG = SCM_TIMESTAMPNS;
+using rx_timestamp_t = struct timespec;
+std::chrono::system_clock::duration sinceEpoch(const struct timespec &ts) {
+    return std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::seconds(ts.tv_sec) +
+                                                                          std::chrono::nanoseconds(ts.tv_nsec));
+}
+#else
+constexpr int RX_TIMESTAMP_OPTION = SO_TIMESTAMP;
+constexpr int RX_TIMESTAMP_CMSG = SCM_TIMESTAMP;
+using rx_timestamp_t = struct timeval;
+std::chrono::system_clock::duration sinceEpoch(const struct timeval &tv) {
+    return std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::seconds(tv.tv_sec) +
+                                                                          std::chrono::microseconds(tv.tv_usec));
+}
+#endif
 }  // namespace
 
 UdpServer::UdpServer(int local_port, const std::string &remote_addr, int remote_port) :
@@ -51,6 +72,11 @@ UdpServer::UdpServer(int local_port, const std::string &remote_addr, int remote_
             throw std::system_error(fcntl_errno, std::system_category(), "unable to set nonblocking socket");
         }
     }
+
+    // Ask the kernel to stamp each datagram on arrival, so receive times don't include the wait until the
+    // next processPackets() call. Not fatal: without it lastReceiveTime() falls back to the read time.
+    const int enable = 1;
+    setsockopt(socket_fd_, SOL_SOCKET, RX_TIMESTAMP_OPTION, &enable, sizeof(enable));
 }
 
 UdpServer::~UdpServer() {
@@ -64,14 +90,37 @@ UdpServer::ReceiveResult UdpServer::processPackets() {
 
     struct sockaddr_in cliaddr;
     memset(&cliaddr, 0, sizeof(cliaddr));
-    socklen_t cli_len = sizeof(cliaddr);
 
-    ssize_t received = recvfrom(socket_fd_, data.data(), data.size(), 0, (struct sockaddr *)&cliaddr, &cli_len);
+    struct iovec iov;
+    iov.iov_base = data.data();
+    iov.iov_len = data.size();
+
+    alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(rx_timestamp_t))];
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.msg_name = &cliaddr;
+    msg.msg_namelen = sizeof(cliaddr);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+
+    ssize_t received = recvmsg(socket_fd_, &msg, 0);
 
     if (received < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
         return ReceiveResult::NO_PACKET;
     } else if (received < 0) {
         throw std::system_error(errno, std::system_category(), "socket read failed");
+    }
+
+    last_receive_time_ = std::chrono::system_clock::now();
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr; cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == RX_TIMESTAMP_CMSG) {
+            rx_timestamp_t stamp;
+            memcpy(&stamp, CMSG_DATA(cmsg), sizeof(stamp));
+            last_receive_time_ = std::chrono::system_clock::time_point(sinceEpoch(stamp));
+            break;
+        }
     }
 
     v1::Envelope envelope;
