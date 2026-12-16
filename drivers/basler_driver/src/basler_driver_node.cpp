@@ -127,8 +127,11 @@ void BaslerDriverNode::reportConnectedFaults() {
     // Read the clock here too, so it is in sync before the first frame and stays so while nobody subscribes.
     camera_->syncClockIfDue();
     if (!camera_->isClockSynced()) {
+        const std::string& reason = camera_->lastClockSyncError();
         sendFaultReport(FAULT_SYSTEM, FAULT_CLOCK_NOT_SYNCED, FAULT_TOV,
-                        "The camera's clock hasn't been read yet; frames are stamped with the host clock until it is");
+                        (reason.empty() ? std::string("The camera's clock hasn't been read yet")
+                                        : "No usable reading of the camera's clock (" + reason + ")") +
+                            "; frames are stamped with the host clock until there is one");
     }
     if (!camera_info_manager_->isCalibrated()) {
         const std::string& url = parameters_->cameraInfoURL();

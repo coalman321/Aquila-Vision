@@ -456,11 +456,20 @@ void BaslerCamera::syncClock() {
             }
         }
     } catch (const GenicamException& e) {
-        RCLCPP_WARN_STREAM(LOGGER, "Unable to read the camera's clock: " << e.what());
+        last_clock_sync_error_ = std::string("unable to read the camera's clock: ") + e.what();
+        RCLCPP_WARN_STREAM_THROTTLE(LOGGER, *host_clock_, 15000, "Unable to read the camera's clock: " << e.what());
     }
-    if (!best || best->round_trip_ns > MAX_LATCH_ROUND_TRIP_NS) {
+    if (!best) {
         return;
     }
+    if (best->round_trip_ns > MAX_LATCH_ROUND_TRIP_NS) {
+        last_clock_sync_error_ = "the quickest clock latch took " + std::to_string(best->round_trip_ns / 1000) +
+                                 " us, over the " + std::to_string(MAX_LATCH_ROUND_TRIP_NS / 1000) + " us limit";
+        RCLCPP_WARN_STREAM_THROTTLE(LOGGER, *host_clock_, 15000,
+                                    "Discarding a reading of the camera's clock: " << last_clock_sync_error_);
+        return;
+    }
+    last_clock_sync_error_.clear();
     const bool first = clock_model_.status().samples == 0;
     if (!clock_model_.addSample(*best)) {
         RCLCPP_WARN(LOGGER,
@@ -483,7 +492,7 @@ bool BaslerCamera::isClockSynced() const { return !usesCameraTimestamps() || clo
 bool BaslerCamera::grab(std::vector<uint8_t>& image, rclcpp::Time& stamp) {
     last_grab_error_.clear();
     if (!is_grabbing_ || stream_ == nullptr) {
-        last_grab_error_ = "the camera is not grabbing";
+        // Grabbing was stopped (stop_grabbing): no frame was asked of the camera, so nothing failed.
         return false;
     }
     // Before triggering, so the latches don't sit between a trigger and its frame.

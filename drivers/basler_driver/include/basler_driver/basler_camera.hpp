@@ -67,8 +67,8 @@ class BaslerCamera {
     // timestamps in use, `stamp` is replaced by the camera's timestamp of the frame in the host clock;
     // otherwise it is left as given.
     bool grab(std::vector<uint8_t>& image, rclcpp::Time& stamp);
-    // Why the last grab() failed; empty after a success, and after a timeout waiting for an external
-    // (non-software) trigger, which is no fault of the camera's.
+    // Why the last grab() failed; empty after a success, while grabbing is stopped, and after a timeout
+    // waiting for an external (non-software) trigger, none of which is the camera's fault.
     const std::string& lastGrabError() const { return last_grab_error_; }
 
     // Whether frames are stamped from the camera's clock (timestamp_source "camera", the camera can latch
@@ -81,6 +81,8 @@ class BaslerCamera {
     // False while camera timestamps are in use but the camera's clock hasn't been read yet, so frames would
     // keep the host clock's stamp.
     bool isClockSynced() const;
+    // Why the last reading of the camera's clock was unusable; empty once one was kept.
+    const std::string& lastClockSyncError() const { return last_clock_sync_error_; }
 
     std::string grabbingStarting();
     std::string grabbingStopping();
@@ -237,6 +239,7 @@ class BaslerCamera {
     std::chrono::steady_clock::duration clock_sync_period_ = std::chrono::seconds(1);
     int clock_sync_samples_ = 5;
     std::chrono::steady_clock::time_point next_clock_sync_{};
+    std::string last_clock_sync_error_;
 };
 
 }  // namespace basler_driver
