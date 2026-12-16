@@ -17,6 +17,18 @@ using namespace std::chrono_literals;
 
 namespace proxy_client {
 
+namespace {
+constexpr const char* FAULT_SYSTEM = "chassis_proxy_client";
+constexpr const char* FAULT_ROBOT_LINK_LOST = "robot_link_lost";
+constexpr const char* FAULT_TIMESYNC_NOT_SYNCED = "timesync_not_synced";
+constexpr const char* FAULT_SEND_FAILED = "send_failed";
+constexpr const char* FAULT_CAMERA_TRANSFORM_MISSING = "camera_transform_missing";
+constexpr const char* FAULT_SNAPSHOT_REQUEST_FAILED = "snapshot_request_failed";
+constexpr std::chrono::duration<double> FAULT_TOV{ 1.0 };
+/// How often to retry opening the UDP socket after it failed
+constexpr double RECONNECT_PERIOD_SEC = 1.0;
+}  // namespace
+
 ProxyClientNode::ProxyClientNode() : basin::node_core::NodeCore("proxy_client") {
     params_ = std::make_unique<ProxyClientNodeParams>(this);
 
@@ -44,33 +56,47 @@ ProxyClientNode::ProxyClientNode() : basin::node_core::NodeCore("proxy_client") 
     clock_servo_ = std::make_unique<ClockServo>(params_->servo);
     last_servo_state_ = clock_servo_->state();
 
+    health_ = std::make_unique<ProxyHealth>(params_->health, get_clock()->now());
+
     tryConnectUdpServer();
 
-    // initialize times. The first sync request goes out after sync_fast_period_sec.
+    // initialize times. The first sync request goes out after sync.fast_period_sec.
     last_sync_time_ = get_clock()->now();
-    last_good_sync_time_ = get_clock()->now();
 
     RCLCPP_INFO(get_logger(), "Proxy client startup complete");
 }
 
 void ProxyClientNode::onTick() {
     // Called periodically by the base class tick timer
+    const rclcpp::Time now = get_clock()->now();
+
+    // A failed (re)bind leaves no socket; keep retrying, the link fault reports it meanwhile
+    if (!udp_server_ && (now - last_connect_attempt_).seconds() >= RECONNECT_PERIOD_SEC) {
+        tryConnectUdpServer();
+    }
+
     try {
-        switch (udp_server_->processPackets()) {
+        switch (udp_server_ ? udp_server_->processPackets() : UdpServer::ReceiveResult::NO_PACKET) {
+            case UdpServer::ReceiveResult::DISPATCHED:
+                health_->packetReceived(now);
+                break;
+            case UdpServer::ReceiveResult::UNHANDLED:
+                // Still proof the robot controller is talking to us
+                health_->packetReceived(now);
+                RCLCPP_DEBUG(get_logger(), "Ignored a proxy packet with no registered handler");
+                break;
             case UdpServer::ReceiveResult::MALFORMED:
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                                      "Dropped a proxy packet that is not a valid Envelope");
                 break;
             case UdpServer::ReceiveResult::VERSION_MISMATCH:
+                health_->versionMismatch(now);
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                                      "Dropped a proxy packet with an unsupported protocol_version (expected %d); "
                                      "is the robot running the same MW-Lib release this build pins?",
                                      v1::PROTOCOL_VERSION_CURRENT);
                 break;
-            case UdpServer::ReceiveResult::UNHANDLED:
-                RCLCPP_DEBUG(get_logger(), "Ignored a proxy packet with no registered handler");
-                break;
-            default:
+            case UdpServer::ReceiveResult::NO_PACKET:
                 break;
         }
     } catch (const std::runtime_error& e) {
@@ -81,7 +107,6 @@ void ProxyClientNode::onTick() {
     }
 
     // Periodically send clock sync requests to keep the servo fed. Poll faster until it locks.
-    const rclcpp::Time now = get_clock()->now();
     const double sync_period = clock_servo_->state() == ClockServo::State::LOCKED ? params_->sync_period_sec
                                                                                     : params_->sync_fast_period_sec;
     if (udp_server_ && (now - last_sync_time_).seconds() >= sync_period) {
@@ -89,23 +114,9 @@ void ProxyClientNode::onTick() {
         last_sync_time_ = now;
     }
 
-    if (clock_servo_->state() != ClockServo::State::UNSYNCED &&
-        (now - last_good_sync_time_).seconds() > params_->sync_holdover_warn_sec) {
-        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
-                             "No clock sync sample accepted for %.1f s; extrapolating offset from drift %.2f ppm",
-                             (now - last_good_sync_time_).seconds(), clock_servo_->drift() * 1e6);
-    }
+    checkSnapshotResponse(now);
 
-    // Check for snapshot response if a request was sent
-    if (snapshot_resp_.valid() && snapshot_resp_.wait_for(0s) == std::future_status::ready) {
-        auto response = snapshot_resp_.get();
-        if (response) {
-            RCLCPP_INFO_STREAM(get_logger(), "Snapshot response received: " << response->response_msg);
-        } else {
-            RCLCPP_ERROR_STREAM(get_logger(), "Snapshot request failed");
-        }
-        snapshot_resp_ = std::shared_future<logging_msgs::srv::SnapshotRequest::Response::SharedPtr>();
-    }
+    reportHealth(now);
 }
 
 void ProxyClientNode::tagSolutionCb(localization_msgs::msg::TagSolution::ConstSharedPtr msg) {
@@ -126,9 +137,12 @@ void ProxyClientNode::tagSolutionCb(localization_msgs::msg::TagSolution::ConstSh
         cam_to_base = tf_buffer_->lookupTransform(msg->header.frame_id, params_->robot_base_frame, rclcpp::Time(0),
                                                   rclcpp::Duration(10ms));
         tf2::fromMsg(cam_to_base.transform, camera_to_base_tf);
+        health_->transform().succeed();
     } catch (const tf2::TransformException& e) {
-        RCLCPP_WARN_STREAM(get_logger(), "Failed to get transform from " << params_->robot_base_frame << " to "
-                                                                         << msg->header.frame_id << " : " << e.what());
+        const std::string desc = "No transform from " + params_->robot_base_frame + " to " + msg->header.frame_id +
+                                 "; dropping tag solutions: " + e.what();
+        health_->transform().fail(desc);
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "%s", desc.c_str());
         return;
     }
     // Calculate base pose in field: base_in_field = camera_in_field * camera_in_base
@@ -159,7 +173,7 @@ void ProxyClientNode::tagSolutionCb(localization_msgs::msg::TagSolution::ConstSh
     robot_pose->set_y_m(base_pose.position.y);
     robot_pose->set_theta_rad(yaw);
 
-    udp_server_->send(envelope);
+    sendToRobot(envelope);
 }
 
 void ProxyClientNode::matchInfoCb(const v1::MatchInfo& msg) {
@@ -199,10 +213,84 @@ void ProxyClientNode::autosnapCb(const v1::AutoSnapshot& msg) {
     logging_msgs::srv::SnapshotRequest::Request::SharedPtr request =
         std::make_shared<logging_msgs::srv::SnapshotRequest::Request>();
     request->description = msg.event_name();
-    request->snapshot_name = "autosnap_" + msg.event_name() + "_" + std::to_string(now.seconds());
-    request->request_id = msg.start() ? request->REQUEST_START : request->REQUEST_STOP;
+    if (msg.start()) {
+        request->request_id = request->REQUEST_START;
+        request->snapshot_name = "autosnap_" + msg.event_name() + "_" + std::to_string(now.seconds());
+        active_autosnaps_[msg.event_name()] = request->snapshot_name;
+    } else {
+        // Stop the snapshot this event started; the logger only stops a running snapshot by its name
+        auto active = active_autosnaps_.find(msg.event_name());
+        if (active == active_autosnaps_.end()) {
+            health_->snapshot().fail("Auto-snapshot stop for event '" + msg.event_name() +
+                                     "' with no matching start");
+            RCLCPP_WARN(get_logger(), "Ignoring auto-snapshot stop for event '%s' with no matching start",
+                        msg.event_name().c_str());
+            return;
+        }
+        request->request_id = request->REQUEST_STOP;
+        request->snapshot_name = active->second;
+        active_autosnaps_.erase(active);
+    }
 
+    if (snapshot_resp_.valid()) {
+        health_->snapshot().fail("Snapshot request for " + snapshot_req_name_ +
+                                 " got no reply before the next request");
+    }
+    if (!snapshot_client_->service_is_ready()) {
+        // Still send it: the logger may come up and answer before the timeout
+        health_->snapshot().fail("Logging service " + std::string(snapshot_client_->get_service_name()) +
+                                 " is not available for snapshot " + request->snapshot_name);
+    }
+
+    snapshot_req_time_ = now;
+    snapshot_req_name_ = request->snapshot_name;
     snapshot_resp_ = snapshot_client_->async_send_request(request).share();
+}
+
+void ProxyClientNode::checkSnapshotResponse(const rclcpp::Time& now) {
+    if (!snapshot_resp_.valid()) {
+        return;
+    }
+
+    if (snapshot_resp_.wait_for(0s) != std::future_status::ready) {
+        if ((now - snapshot_req_time_).seconds() > params_->snapshot_timeout_sec) {
+            health_->snapshot().fail("No reply from the logging service within " +
+                                     std::to_string(static_cast<int>(params_->snapshot_timeout_sec)) +
+                                     " s for snapshot " + snapshot_req_name_);
+            RCLCPP_ERROR(get_logger(), "Snapshot request for %s timed out", snapshot_req_name_.c_str());
+            snapshot_resp_ = {};
+        }
+        return;
+    }
+
+    const auto response = snapshot_resp_.get();
+    snapshot_resp_ = {};
+    if (!response) {
+        health_->snapshot().fail("Snapshot request for " + snapshot_req_name_ + " failed with no response");
+        RCLCPP_ERROR(get_logger(), "Snapshot request for %s failed", snapshot_req_name_.c_str());
+    } else if (response->resp_code != response->RESPONSE_OK) {
+        health_->snapshot().fail("Logging service rejected snapshot " + snapshot_req_name_ + " (code " +
+                                 std::to_string(response->resp_code) + "): " + response->response_msg);
+        RCLCPP_ERROR(get_logger(), "Snapshot request rejected: %s", response->response_msg.c_str());
+    } else {
+        health_->snapshot().succeed();
+        RCLCPP_INFO_STREAM(get_logger(), "Snapshot response received: " << response->response_msg);
+    }
+}
+
+bool ProxyClientNode::sendToRobot(const v1::Envelope& envelope) {
+    if (!udp_server_) {
+        return false;  // robot_link_lost already reports the missing socket
+    }
+    try {
+        udp_server_->send(envelope);
+    } catch (const std::system_error& e) {
+        health_->sendResult(get_clock()->now(), false, std::string("Failed to send to the robot controller: ") + e.what());
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Failed to send to the robot controller: %s", e.what());
+        return false;
+    }
+    health_->sendResult(get_clock()->now(), true);
+    return true;
 }
 
 void ProxyClientNode::sendSyncRequest() {
@@ -215,7 +303,9 @@ void ProxyClientNode::sendSyncRequest() {
 
     sync_req->set_req_id(req_id);
     *sync_req->mutable_client_send() = toProto(send_time);
-    udp_server_->send(envelope);
+    if (!sendToRobot(envelope)) {
+        return;
+    }
 
     // Remember the request so the response can be matched to it. Anything older than the last few
     // requests would fail the round trip check anyway.
@@ -255,7 +345,7 @@ void ProxyClientNode::syncResponseCb(const v1::TimesyncResponse& msg) {
     switch (result) {
         case ClockServo::SampleResult::ACCEPTED:
         case ClockServo::SampleResult::STEPPED:
-            last_good_sync_time_ = get_clock()->now();
+            health_->syncSampleAccepted(get_clock()->now());
             break;
         default:
             break;
@@ -280,6 +370,36 @@ void ProxyClientNode::syncResponseCb(const v1::TimesyncResponse& msg) {
         RCLCPP_INFO(get_logger(), "Clock sync %s -> %s (drift %.2f ppm)", toString(last_servo_state_),
                     toString(clock_servo_->state()), clock_servo_->drift() * 1e6);
         last_servo_state_ = clock_servo_->state();
+    }
+}
+
+void ProxyClientNode::reportHealth(const rclcpp::Time& now) {
+    const ProxyHealth::Status status = health_->evaluate(now, udp_server_ != nullptr, *clock_servo_);
+
+    // Each failing check is re-sent every tick; a report is valid for FAULT_TOV, so a fault clears on its
+    // own shortly after its check passes again
+    const std::pair<const char*, const ProxyHealth::Check*> checks[] = {
+        { FAULT_ROBOT_LINK_LOST, &status.link },
+        { FAULT_TIMESYNC_NOT_SYNCED, &status.sync },
+        { FAULT_SEND_FAILED, &status.send },
+        { FAULT_CAMERA_TRANSFORM_MISSING, &status.transform },
+        { FAULT_SNAPSHOT_REQUEST_FAILED, &status.snapshot },
+    };
+    for (const auto& [fault, check] : checks) {
+        if (!check->ok) {
+            sendFaultReport(FAULT_SYSTEM, fault, FAULT_TOV, check->desc);
+        }
+
+        // Log raises and clears once rather than every tick
+        auto [last, inserted] = check_ok_.try_emplace(fault, true);
+        if (check->ok != last->second) {
+            if (check->ok) {
+                RCLCPP_INFO(get_logger(), "Fault %s cleared", fault);
+            } else {
+                RCLCPP_WARN(get_logger(), "Fault %s raised: %s", fault, check->desc.c_str());
+            }
+            last->second = check->ok;
+        }
     }
 }
 
@@ -330,12 +450,13 @@ void ProxyClientNode::detectionsCb(vision_msgs::msg::Detection2DArray::ConstShar
         detection->set_theta_y_rad(atan((best->bbox.center.position.y - cam_info_->k.at(5)) / cam_info_->k.at(4)));
     }
 
-    udp_server_->send(envelope);
+    sendToRobot(envelope);
 }
 
 void ProxyClientNode::tryConnectUdpServer() {
     // reset existing client and server if they exist
     udp_server_.reset();
+    last_connect_attempt_ = get_clock()->now();
 
     try {
         RCLCPP_INFO(get_logger(), "Binding local UDP port %d for proxy communication", params_->client_port);
