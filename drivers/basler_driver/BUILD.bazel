@@ -60,6 +60,14 @@ DYNAMIC_DEPS_SELECT = select({
     "//conditions:default": [],
 })
 
+# Maps the camera's timestamp counter onto ROS time. Plain C++, so it is tested without a camera.
+cc_library(
+    name = "camera_clock",
+    srcs = ["src/camera_clock.cpp"],
+    hdrs = ["include/basler_driver/camera_clock.hpp"],
+    includes = ["include"],
+)
+
 # The camera itself, through Aravis: no ROS beyond message/parameter types.
 cc_library(
     name = "camera",
@@ -79,6 +87,7 @@ cc_library(
     ],
     includes = ["include"],
     deps = [
+        ":camera_clock",
         ":camera_msgs",
         "//basin/core/node_core",
         "@aravis",
@@ -162,6 +171,17 @@ cc_test(
     dynamic_deps = DYNAMIC_DEPS_SELECT,
     deps = DYNAMIC_DEPENDENCIES.values() + [
         ":basler_driver_node",
+        "@rosdistro//cc:googletest",
+    ],
+)
+
+# The camera-to-ROS clock mapping on its own: synthetic clock readings, no camera.
+cc_test(
+    name = "camera_clock_test",
+    size = "small",
+    srcs = ["test/test_camera_clock.cpp"],
+    deps = [
+        ":camera_clock",
         "@rosdistro//cc:googletest",
     ],
 )

@@ -55,9 +55,11 @@ class BaslerDriverNode : public basin::node_core::NodeCore {
         std::optional<rclcpp::ParameterValue> fallback;
     };
 
-    // Opens the camera and starts grabbing. False if it isn't there (onTick() retries) or can't be set up
-    // (the node shuts down).
+    // Opens the camera and starts grabbing. False if it isn't there or can't be set up; either way the node
+    // keeps running without it and onTick() raises camera_disconnected and retries.
     bool connect();
+    // Raises the faults that can hold while the camera is connected: clock not in sync, no calibration.
+    void reportConnectedFaults();
     bool initAndRegister();
     bool startGrabbing();
     void spin();
@@ -130,6 +132,8 @@ class BaslerDriverNode : public basin::node_core::NodeCore {
     std::vector<FeatureParameter> feature_parameters_;
     bool feature_parameters_declared_ = false;
     std::chrono::steady_clock::time_point next_connect_attempt_;
+    // Why the camera is missing when it was found (couldn't be set up, was unplugged); empty if never found.
+    std::string connect_error_;
     // Set by shutdown(), so onTick() leaves the released camera closed.
     bool shut_down_ = false;
     // Parameters to replay when the camera reconnects, in the order they were set.

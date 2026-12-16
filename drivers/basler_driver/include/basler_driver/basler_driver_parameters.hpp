@@ -83,6 +83,13 @@ class BaslerDriverParameters : public basin::node_core::NodeParams {
     // 0 = OneByOne, 1 = LatestImageOnly, 2 = LatestImages.
     int grab_strategy_ = 0;
 
+    // "camera": stamp frames with the camera's own timestamp, mapped onto ROS time (falls back to "host"
+    // when the camera can't latch its counter). "host": the ROS time the driver asked for the frame.
+    std::string timestamp_source_ = "camera";
+    // Seconds between readings of the camera's clock, and latches per reading (the quickest one is kept).
+    double clock_sync_period_ = 1.0;
+    int clock_sync_samples_ = 5;
+
    private:
     // createParam(), also taking integer overrides for double and string parameters. Returns whether
     // `name` was given at launch, which several parameters use to tell "set by the user" from

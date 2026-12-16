@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <optional>
 #include <rclcpp/logging.hpp>
 #include <sensor_msgs/image_encodings.hpp>
 #include <sstream>
@@ -23,6 +24,9 @@ const char* const NOT_SUPPORTED = "The connected Camera not supporting this feat
 
 // Entries of BalanceWhiteAuto, by the white_balance_auto code.
 const std::vector<std::string> BALANCE_WHITE_AUTO = { "Off", "Once", "Continuous" };
+
+// A clock reading whose latch took longer than this (the host was busy) says too little to keep.
+constexpr int64_t MAX_LATCH_ROUND_TRIP_NS = 2'000'000;
 
 }  // namespace
 
@@ -70,7 +74,6 @@ BaslerCamera::BaslerCamera(ArvCamera* camera) : camera_(camera), genicam_(arv_ca
     // Out-of-range writes fail the way GenApi's OutOfRangeException does rather than being clamped.
     arv_camera_set_range_check_policy(camera_, ARV_RANGE_CHECK_POLICY_ENABLE);
     g_signal_connect(arv_camera_get_device(camera_), "control-lost", G_CALLBACK(&BaslerCamera::onControlLost), this);
-    chunk_parser_ = arv_camera_create_chunk_parser(camera_);
     try {
         if (genicam_.isReadable("DeviceUserID")) {
             device_user_id_ = genicam_.getString("DeviceUserID");
@@ -84,7 +87,6 @@ BaslerCamera::BaslerCamera(ArvCamera* camera) : camera_(camera), genicam_(arv_ca
 BaslerCamera::~BaslerCamera() {
     grabbingStopping();
     g_signal_handlers_disconnect_by_data(arv_camera_get_device(camera_), this);
-    g_clear_object(&chunk_parser_);
     g_object_unref(camera_);
 }
 
@@ -254,6 +256,19 @@ bool BaslerCamera::startGrabbing(const BaslerDriverParameters& parameters) {
 
         grab_strategy_ = parameters.grab_strategy_;
         setTimeouts(parameters.grab_timeout_, parameters.trigger_timeout_);
+
+        camera_timestamps_requested_ = parameters.timestamp_source_ == "camera";
+        clock_sync_period_ = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(parameters.clock_sync_period_));
+        clock_sync_samples_ = parameters.clock_sync_samples_;
+        can_latch_timestamp_ = genicam_.isAvailable("TimestampLatch") && genicam_.isAvailable("TimestampLatchValue");
+        clock_model_.reset();
+        next_clock_sync_ = {};  // the first grab reads the clock
+        if (camera_timestamps_requested_ && !can_latch_timestamp_) {
+            RCLCPP_WARN(LOGGER,
+                        "The camera has no TimestampLatch/TimestampLatchValue, so its timestamps can't be mapped "
+                        "onto ROS time. Frames are stamped with the host clock instead.");
+        }
         if (genicam_.isReadable("DeviceUserID")) {
             device_user_id_ = genicam_.getString("DeviceUserID");
         }
@@ -421,10 +436,59 @@ bool BaslerCamera::waitForFrameTriggerReady() {
     return true;
 }
 
+bool BaslerCamera::usesCameraTimestamps() const {
+    return camera_timestamps_requested_ && can_latch_timestamp_ && host_clock_ != nullptr &&
+           !host_clock_->ros_time_is_active();
+}
+
+void BaslerCamera::syncClock() {
+    next_clock_sync_ = std::chrono::steady_clock::now() + clock_sync_period_;
+    std::optional<CameraClockModel::Sample> best;
+    try {
+        for (int i = 0; i < clock_sync_samples_; ++i) {
+            const int64_t before = host_clock_->now().nanoseconds();
+            genicam_.execute("TimestampLatch");
+            const int64_t after = host_clock_->now().nanoseconds();
+            const int64_t ticks = genicam_.getInt("TimestampLatchValue");
+            const int64_t round_trip = after - before;
+            if (!best || round_trip < best->round_trip_ns) {
+                best = CameraClockModel::Sample{ ticks, before + round_trip / 2, round_trip };
+            }
+        }
+    } catch (const GenicamException& e) {
+        RCLCPP_WARN_STREAM(LOGGER, "Unable to read the camera's clock: " << e.what());
+    }
+    if (!best || best->round_trip_ns > MAX_LATCH_ROUND_TRIP_NS) {
+        return;
+    }
+    const bool first = clock_model_.status().samples == 0;
+    if (!clock_model_.addSample(*best)) {
+        RCLCPP_WARN(LOGGER,
+                    "The camera's clock jumped against ROS time (the camera restarted, or the host clock was "
+                    "stepped). Measuring it again.");
+    } else if (first) {
+        RCLCPP_INFO_STREAM(LOGGER, "Stamping frames with the camera's clock (latch round trip "
+                                       << best->round_trip_ns / 1000 << " us)");
+    }
+}
+
+void BaslerCamera::syncClockIfDue() {
+    if (usesCameraTimestamps() && std::chrono::steady_clock::now() >= next_clock_sync_) {
+        syncClock();
+    }
+}
+
+bool BaslerCamera::isClockSynced() const { return !usesCameraTimestamps() || clock_model_.status().samples > 0; }
+
 bool BaslerCamera::grab(std::vector<uint8_t>& image, rclcpp::Time& stamp) {
+    last_grab_error_.clear();
     if (!is_grabbing_ || stream_ == nullptr) {
+        last_grab_error_ = "the camera is not grabbing";
         return false;
     }
+    // Before triggering, so the latches don't sit between a trigger and its frame.
+    const bool camera_timestamps = usesCameraTimestamps();
+    syncClockIfDue();
     ArvBuffer* buffer = nullptr;
     bool software_triggered = false;
     try {
@@ -443,6 +507,7 @@ bool BaslerCamera::grab(std::vector<uint8_t>& image, rclcpp::Time& stamp) {
             if (!waitForFrameTriggerReady()) {
                 RCLCPP_ERROR(LOGGER,
                              "Error WaitForFrameTriggerReady() timed out, impossible to ExecuteSoftwareTrigger()");
+                last_grab_error_ = "timed out waiting for the camera to be ready for a trigger";
                 return false;
             }
             genicam_.execute("TriggerSoftware");
@@ -450,8 +515,10 @@ bool BaslerCamera::grab(std::vector<uint8_t>& image, rclcpp::Time& stamp) {
     } catch (const GenicamException& e) {
         if (removed_) {
             RCLCPP_ERROR(LOGGER, "Lost connection to the camera . . .");
+            last_grab_error_ = "lost connection to the camera";
         } else {
             RCLCPP_ERROR_STREAM(LOGGER, "An image grabbing exception occurred: " << e.what());
+            last_grab_error_ = std::string("unable to trigger a frame: ") + e.what();
         }
         return false;
     }
@@ -460,10 +527,13 @@ bool BaslerCamera::grab(std::vector<uint8_t>& image, rclcpp::Time& stamp) {
     if (buffer == nullptr) {
         if (removed_) {
             RCLCPP_ERROR(LOGGER, "Lost connection to the camera . . .");
+            last_grab_error_ = "lost connection to the camera";
         } else if (!software_triggered) {
+            // An external trigger that hasn't fired yet: nothing is wrong with the camera.
             RCLCPP_ERROR(LOGGER, "Waiting for Trigger signal");
         } else {
             RCLCPP_ERROR(LOGGER, "An image grabbing exception occurred: timed out waiting for a frame");
+            last_grab_error_ = "timed out waiting for a frame";
         }
         return false;
     }
@@ -471,6 +541,8 @@ bool BaslerCamera::grab(std::vector<uint8_t>& image, rclcpp::Time& stamp) {
     const ArvBufferStatus status = arv_buffer_get_status(buffer);
     if (status != ARV_BUFFER_STATUS_SUCCESS) {
         RCLCPP_ERROR_STREAM(LOGGER, "Error: grab failed with Aravis buffer status " << static_cast<int>(status));
+        last_grab_error_ = "the frame arrived incomplete (Aravis buffer status " +
+                           std::to_string(static_cast<int>(status)) + ")";
         recycle(buffer);
         return false;
     }
@@ -485,6 +557,8 @@ bool BaslerCamera::grab(std::vector<uint8_t>& image, rclcpp::Time& stamp) {
     const auto* data = static_cast<const uint8_t*>(arv_buffer_get_image_data(buffer, &size));
     if (data == nullptr || size < img_size_byte_) {
         RCLCPP_ERROR_STREAM(LOGGER, "Error: frame holds " << size << " bytes, expected " << img_size_byte_);
+        last_grab_error_ =
+            "the frame holds " + std::to_string(size) + " bytes, expected " + std::to_string(img_size_byte_);
         recycle(buffer);
         return false;
     }
@@ -500,24 +574,18 @@ bool BaslerCamera::grab(std::vector<uint8_t>& image, rclcpp::Time& stamp) {
         std::memcpy(image.data(), data, img_size_byte_);
     }
 
-    try {
-        if (genicam_.isAvailable("ChunkModeActive") && genicam_.getBool("ChunkModeActive") &&
-            genicam_.isWritable("ChunkSelector")) {
-            genicam_.setEnum("ChunkSelector", "Timestamp");
-            if (genicam_.getBool("ChunkEnable")) {
-                GError* error = nullptr;
-                const gint64 timestamp =
-                    arv_chunk_parser_get_integer_value(chunk_parser_, buffer, "ChunkTimestamp", &error);
-                if (error == nullptr) {
-                    stamp = rclcpp::Time(static_cast<int64_t>(timestamp), stamp.get_clock_type());
-                } else {
-                    RCLCPP_WARN_STREAM(LOGGER, "Error while trying to get the chunk timestamp: " << error->message);
-                    g_error_free(error);
-                }
-            }
+    if (camera_timestamps) {
+        // The camera's counter when it took the frame, from the frame's USB3 Vision leader.
+        const guint64 ticks = arv_buffer_get_timestamp(buffer);
+        const std::optional<int64_t> host_ns =
+            ticks != 0 ? clock_model_.toHost(static_cast<int64_t>(ticks)) : std::nullopt;
+        if (host_ns) {
+            stamp = rclcpp::Time(*host_ns, host_clock_->get_clock_type());
+        } else {
+            RCLCPP_WARN_ONCE(LOGGER,
+                             "A frame came without a camera timestamp, or before the camera's clock was read; "
+                             "it keeps the host clock's stamp.");
         }
-    } catch (const GenicamException& e) {
-        RCLCPP_WARN_STREAM(LOGGER, "An exception while getting the chunk timestamp occurred: " << e.what());
     }
     recycle(buffer);
     is_ready_ = true;

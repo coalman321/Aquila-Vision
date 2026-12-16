@@ -27,22 +27,14 @@
     },
 
     "mounts": [
-        // Keep Bazel's output base and repository cache in a named volume:
-        // it survives container rebuilds, and is much faster than a bind mount.
-        "source=aquila-bazel-cache-${devcontainerId},target=/home/dev/.cache/bazel,type=volume",
-
-        // Keep Claude Code's config dir (login credentials, settings, session
-        // history) in a named volume so you stay logged in across rebuilds.
-        "source=aquila-claude-config-${devcontainerId},target=/home/dev/.claude,type=volume",
-
+        // Common project mounts
+        "source=bazel-cache,target=/home/dev/.cache/bazel,type=volume",
+        "source=gitlab-config,target=/home/dev/.config/gitlab,type=volume",
+        "source=claude-config,target=/home/dev/.claude,type=volume",
+        
         // Keep the bash history file in a named volume so shell history
         // survives container rebuilds. The Dockerfile points HISTFILE here.
         "source=aquila-shell-history-${devcontainerId},target=/home/dev/.shell-history,type=volume",
-
-        // Keep the GitLab access token for the private Bazel registry (read by
-        // tools/gitlab_cred_helper) in a named volume so it only has to be set
-        // up once, not after every rebuild.
-        "source=aquila-gitlab-config-${devcontainerId},target=/home/dev/.config/gitlab,type=volume"
     ],
 
     "containerEnv": {

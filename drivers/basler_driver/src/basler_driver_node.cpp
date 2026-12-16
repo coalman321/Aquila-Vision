@@ -17,14 +17,23 @@ using ComponentStatus = basler_driver_msgs::msg::ComponentStatus;
 using Trigger = std_srvs::srv::Trigger;
 
 constexpr const char* FAULT_SYSTEM = "basler_driver";
+// No usable camera: none found, or one found that couldn't be set up.
 constexpr const char* FAULT_CAMERA_DISCONNECTED = "camera_disconnected";
+// A frame was asked for and didn't arrive whole.
+constexpr const char* FAULT_CAMERA_READ_FAILED = "camera_read_failed";
+// Camera timestamps are in use but the camera's clock hasn't been read yet.
+constexpr const char* FAULT_CLOCK_NOT_SYNCED = "clock_not_synced";
+// No intrinsic calibration loaded, so no ~/image_rect and an all-zero camera_info.
+constexpr const char* FAULT_NO_INTRINSIC_CALIBRATION = "no_intrinsic_calibration";
 constexpr std::chrono::duration<double> FAULT_TOV{ 1.0 };
 // How often onTick() tries to open a missing camera.
 constexpr std::chrono::seconds CONNECT_RETRY_PERIOD{ 2 };
 
 // Set at launch only: they say which camera this node drives and how it starts.
-const std::set<std::string> IDENTITY_PARAMETERS = { "camera_frame", "device_user_id", "device_serial",
-                                                    "camera_info_url", "startup_user_set" };
+const std::set<std::string> IDENTITY_PARAMETERS = {
+    "camera_frame",     "device_user_id",   "device_serial",     "camera_info_url",
+    "startup_user_set", "timestamp_source", "clock_sync_period", "clock_sync_samples",
+};
 
 // Launch settings startGrabbing() does not apply itself, so applyRemainingSettings() does.
 const std::set<std::string> LATE_PARAMETERS = {
@@ -86,18 +95,25 @@ BaslerDriverNode::BaslerDriverNode(const rclcpp::NodeOptions& options) :
 }
 
 void BaslerDriverNode::onTick() {
-    // Frames are grabbed on their own frame_rate timer (resetFrameTimer()); the tick watches the connection.
+    // Frames are grabbed on their own frame_rate timer (resetFrameTimer()); the tick watches the connection
+    // and raises the faults that hold while it lasts.
     std::lock_guard<std::recursive_mutex> lock(grab_mutex_);
-    if (camera_ || shut_down_) {
+    if (shut_down_) {
         return;
     }
-    std::string camera ="the first Basler camera found";
+    if (camera_) {
+        reportConnectedFaults();
+        return;
+    }
+    std::string camera = "the first Basler camera found";
     if (!parameters_->deviceUserID().empty()) {
         camera = "device_user_id '" + parameters_->deviceUserID() + "'";
     } else if (!parameters_->deviceSerial().empty()) {
         camera = "device_serial '" + parameters_->deviceSerial() + "'";
     }
-    sendFaultReport(FAULT_SYSTEM, FAULT_CAMERA_DISCONNECTED, FAULT_TOV, "No camera connected (" + camera + ")");
+    sendFaultReport(FAULT_SYSTEM, FAULT_CAMERA_DISCONNECTED, FAULT_TOV,
+                    connect_error_.empty() ? "No camera connected (" + camera + ")"
+                                           : "Camera (" + camera + ") " + connect_error_);
 
     const auto now = std::chrono::steady_clock::now();
     if (now < next_connect_attempt_) {
@@ -105,6 +121,21 @@ void BaslerDriverNode::onTick() {
     }
     next_connect_attempt_ = now + CONNECT_RETRY_PERIOD;
     connect();
+}
+
+void BaslerDriverNode::reportConnectedFaults() {
+    // Read the clock here too, so it is in sync before the first frame and stays so while nobody subscribes.
+    camera_->syncClockIfDue();
+    if (!camera_->isClockSynced()) {
+        sendFaultReport(FAULT_SYSTEM, FAULT_CLOCK_NOT_SYNCED, FAULT_TOV,
+                        "The camera's clock hasn't been read yet; frames are stamped with the host clock until it is");
+    }
+    if (!camera_info_manager_->isCalibrated()) {
+        const std::string& url = parameters_->cameraInfoURL();
+        sendFaultReport(FAULT_SYSTEM, FAULT_NO_INTRINSIC_CALIBRATION, FAULT_TOV,
+                        url.empty() ? "No intrinsic calibration: camera_info_url is not set"
+                                    : "No intrinsic calibration could be loaded from '" + url + "'");
+    }
 }
 
 void BaslerDriverNode::declareNodeParameters() {
@@ -133,19 +164,36 @@ bool BaslerDriverNode::connect() {
     syncing_parameters_ = false;
     is_sleeping_ = get_parameter("sleeping").as_bool();
 
-    if (!initAndRegister()) {
-        if (camera_ == nullptr) {
+    // Any failure leaves the node running without a camera: onTick() raises camera_disconnected with
+    // connect_error_ and tries again.
+    try {
+        if (!initAndRegister()) {
+            if (camera_ == nullptr) {
+                connect_error_.clear();
+                return false;
+            }
+            connect_error_ = "was found but could not be configured";
+            RCLCPP_ERROR_THROTTLE(LOGGER, *get_clock(), 15000,
+                                  "Error when trying to init and register. Will release the camera and retry.");
+            camera_.reset();
             return false;
         }
-        RCLCPP_ERROR(LOGGER, "Error when trying to init and register. Shutting down now.");
-        rclcpp::shutdown();
+        if (!startGrabbing()) {
+            connect_error_ = "was found but could not start grabbing";
+            RCLCPP_ERROR_THROTTLE(LOGGER, *get_clock(), 15000,
+                                  "Error when trying to start grabbing. Will release the camera and retry.");
+            camera_.reset();
+            return false;
+        }
+    } catch (const std::exception& e) {
+        connect_error_ = std::string("was found but setting it up failed: ") + e.what();
+        RCLCPP_ERROR_STREAM_THROTTLE(LOGGER, *get_clock(), 15000,
+                                     "Error while setting up the camera (" << e.what()
+                                                                           << "). Will release the camera and retry.");
+        camera_.reset();
         return false;
     }
-    if (!startGrabbing()) {
-        RCLCPP_ERROR(LOGGER, "Error when trying to start grabbing. Shutting down now.");
-        rclcpp::shutdown();
-        return false;
-    }
+    connect_error_.clear();
 
     const bool reconnect = feature_parameters_declared_;
     declareFeatureParameters();
@@ -203,6 +251,7 @@ bool BaslerDriverNode::initAndRegister() {
 }
 
 bool BaslerDriverNode::startGrabbing() {
+    camera_->setHostClock(get_clock());
     if (!camera_->startGrabbing(*parameters_)) {
         return false;
     }
@@ -318,12 +367,20 @@ void BaslerDriverNode::spin() {
         publishStatus(ComponentStatus::ERROR, "Camera has been removed, trying to reset");
         std::lock_guard<std::recursive_mutex> lock(grab_mutex_);
         camera_.reset();
+        connect_error_ = "was unplugged or lost";
         return;
     }
 
     const bool any_subscriber = img_raw_pub_.getNumSubscribers() != 0 || getNumSubscribersRectImagePub() != 0;
     if (!is_sleeping_ && any_subscriber) {
         if (!grabImage()) {
+            if (!camera_->lastGrabError().empty()) {
+                // Held for two frame periods at least, so a slow frame_rate doesn't let it lapse between frames.
+                const std::chrono::duration<double> tov =
+                    std::max(FAULT_TOV, std::chrono::duration<double>(2.0 / std::max(parameters_->frameRate(), 0.1)));
+                sendFaultReport(FAULT_SYSTEM, FAULT_CAMERA_READ_FAILED, tov,
+                                "Unable to read a frame from the camera: " + camera_->lastGrabError());
+            }
             return;
         }
         if (img_raw_pub_.getNumSubscribers() > 0) {
@@ -477,7 +534,7 @@ void BaslerDriverNode::declareFeatureParameters() {
         { "chunk_mode_active",
           { "ChunkModeActive" },
           ParameterType::PARAMETER_BOOL,
-          "Append chunk data to frames. With chunks.Timestamp on, images are stamped with the camera's clock." },
+          "Append chunk data to frames." },
     };
     for (const auto& [name, feature, type, description] :
          std::vector<std::tuple<std::string, std::string, ParameterType, std::string>>{
@@ -1213,6 +1270,16 @@ void BaslerDriverNode::createDiagnostics(diagnostic_updater::DiagnosticStatusWra
         stat.add("failed_buffer_count", camera_->getStatisticFailedBufferCount());
         stat.add("buffer_underrun_count", camera_->getStatisticBufferUnderrunCount());
         stat.add("missed_frame_count", camera_->getStatisticMissedFrameCount());
+        const bool camera_timestamps = camera_->usesCameraTimestamps();
+        stat.add("timestamp_source", camera_timestamps ? "camera" : "host");
+        if (camera_timestamps) {
+            const CameraClockModel::Status clock = camera_->clockStatus();
+            stat.add("clock_sync_samples", clock.samples);
+            stat.add("clock_drift_ppm", clock.drift_ppm);
+            stat.add("clock_rms_residual_us", clock.rms_residual_ns / 1000.0);
+            stat.add("clock_latch_round_trip_us", static_cast<double>(clock.last_round_trip_ns) / 1000.0);
+            stat.add("clock_resets", clock.resets);
+        }
     } else {
         diagnostics_updater_.setHardwareID(parameters_->deviceUserID());
         stat.summary(diagnostic_msgs::msg::DiagnosticStatus::ERROR, "No camera connected");

@@ -3,10 +3,12 @@
 #include <arv.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <memory>
 #include <optional>
+#include <rclcpp/clock.hpp>
 #include <rclcpp/parameter_value.hpp>
 #include <rclcpp/time.hpp>
 #include <sensor_msgs/msg/camera_info.hpp>
@@ -17,6 +19,7 @@
 
 #include "basler_driver/basler_driver_parameters.hpp"
 #include "basler_driver/binary_exposure_search.hpp"
+#include "basler_driver/camera_clock.hpp"
 #include "basler_driver/genicam.hpp"
 
 namespace basler_driver {
@@ -49,17 +52,35 @@ class BaslerCamera {
     bool applySoftwareTriggerConfiguration();
     // Loads startup_user_set and sets the auto function limits.
     bool applyCamSpecificStartupSettings(const BaslerDriverParameters& parameters);
-    // Sets shutter mode, image encoding and stream settings, starts acquisition and grabs one frame to
-    // check it works.
+    // The clock frames are stamped in (the node's). Camera timestamps need it; without one, grab() keeps
+    // the stamp it is given.
+    void setHostClock(rclcpp::Clock::SharedPtr clock) { host_clock_ = std::move(clock); }
+    // Sets shutter mode, image encoding, stream and timestamp settings, starts acquisition and grabs one
+    // frame to check it works.
     bool startGrabbing(const BaslerDriverParameters& parameters);
 
     bool isReady() const { return is_ready_; }
     bool isCamRemoved() const { return removed_; }
     bool isGrabbing() const { return is_grabbing_; }
 
-    // Grabs one frame into `image` (triggering it if the camera is in software trigger mode). `stamp`
-    // is replaced by the frame's chunk timestamp when chunk mode with the Timestamp chunk is on.
+    // Grabs one frame into `image` (triggering it if the camera is in software trigger mode). With camera
+    // timestamps in use, `stamp` is replaced by the camera's timestamp of the frame in the host clock;
+    // otherwise it is left as given.
     bool grab(std::vector<uint8_t>& image, rclcpp::Time& stamp);
+    // Why the last grab() failed; empty after a success, and after a timeout waiting for an external
+    // (non-software) trigger, which is no fault of the camera's.
+    const std::string& lastGrabError() const { return last_grab_error_; }
+
+    // Whether frames are stamped from the camera's clock (timestamp_source "camera", the camera can latch
+    // its counter, and the host clock isn't simulated time).
+    bool usesCameraTimestamps() const;
+    CameraClockModel::Status clockStatus() const { return clock_model_.status(); }
+    // Takes a clock reading if one is due. grab() does this itself; the node also calls it while no frames
+    // are grabbed, so the clock is in sync before the first one. Not to be called during a grab().
+    void syncClockIfDue();
+    // False while camera timestamps are in use but the camera's clock hasn't been read yet, so frames would
+    // keep the host clock's stamp.
+    bool isClockSynced() const;
 
     std::string grabbingStarting();
     std::string grabbingStopping();
@@ -167,12 +188,15 @@ class BaslerCamera {
     void currentStreamStatistics(guint64& completed, guint64& failures, guint64& underruns) const;
     bool setExtendedBrightness(const int& target_brightness, const float& current_brightness);
 
+    // Latches the camera's counter clock_sync_samples_ times, bracketed by host clock readings, and gives
+    // the quickest round trip to the clock model.
+    void syncClock();
+
     static void onControlLost(ArvDevice* device, gpointer user_data);
 
     ArvCamera* camera_;
     Genicam genicam_;
     ArvStream* stream_ = nullptr;
-    ArvChunkParser* chunk_parser_ = nullptr;
     std::deque<ArvBuffer*> pending_;
     bool is_grabbing_ = false;
     bool is_ready_ = false;
@@ -202,8 +226,17 @@ class BaslerCamera {
     guint64 missed_frames_ = 0;
     guint64 last_frame_id_ = 0;
     bool has_last_frame_id_ = false;
+    std::string last_grab_error_;
 
     std::unique_ptr<BinaryExposureSearch> binary_exp_search_;
+
+    rclcpp::Clock::SharedPtr host_clock_;
+    CameraClockModel clock_model_;
+    bool camera_timestamps_requested_ = false;
+    bool can_latch_timestamp_ = false;
+    std::chrono::steady_clock::duration clock_sync_period_ = std::chrono::seconds(1);
+    int clock_sync_samples_ = 5;
+    std::chrono::steady_clock::time_point next_clock_sync_{};
 };
 
 }  // namespace basler_driver
