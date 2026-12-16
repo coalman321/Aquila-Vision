@@ -4,6 +4,8 @@
 #include <tf2/LinearMath/Transform.hpp>
 #include <yaml-cpp/yaml.h>
 
+#include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <limits>
 #include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
@@ -39,10 +41,14 @@ ProxyClientNode::ProxyClientNode() : basin::node_core::NodeCore("proxy_client") 
 
     snapshot_client_ = create_client<logging_msgs::srv::SnapshotRequest>("/log/snapshot_request");
 
+    clock_servo_ = std::make_unique<ClockServo>(params_->servo);
+    last_servo_state_ = clock_servo_->state();
+
     tryConnectUdpServer();
 
-    // initialize times
+    // initialize times. The first sync request goes out after sync_fast_period_sec.
     last_sync_time_ = get_clock()->now();
+    last_good_sync_time_ = get_clock()->now();
 
     RCLCPP_INFO(get_logger(), "Proxy client startup complete");
 }
@@ -74,19 +80,20 @@ void ProxyClientNode::onTick() {
         tryConnectUdpServer();
     }
 
-    // Periodically send clock sync requests to the server to maintain an accurate estimate of the clock offset
+    // Periodically send clock sync requests to keep the servo fed. Poll faster until it locks.
     const rclcpp::Time now = get_clock()->now();
-    if (now - last_sync_time_ > rclcpp::Duration(5s)) {
-        v1::Envelope envelope;
-        v1::TimesyncRequest* sync_req = envelope.mutable_timesync_request();
-
-        RCLCPP_INFO(get_logger(), "Sending clock sync request to server");
-
-        *sync_req->mutable_client_send() = toProto(get_clock()->now());
-        udp_server_->send(envelope);
+    const double sync_period = clock_servo_->state() == ClockServo::State::kLocked ? params_->sync_period_sec
+                                                                                    : params_->sync_fast_period_sec;
+    if (udp_server_ && (now - last_sync_time_).seconds() >= sync_period) {
+        sendSyncRequest();
         last_sync_time_ = now;
+    }
 
-        RCLCPP_INFO(get_logger(), "Sent clock sync request to server");
+    if (clock_servo_->state() != ClockServo::State::kUnsynced &&
+        (now - last_good_sync_time_).seconds() > params_->sync_holdover_warn_sec) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
+                             "No clock sync sample accepted for %.1f s; extrapolating offset from drift %.2f ppm",
+                             (now - last_good_sync_time_).seconds(), clock_servo_->drift() * 1e6);
     }
 
     // Check for snapshot response if a request was sent
@@ -141,7 +148,7 @@ void ProxyClientNode::tagSolutionCb(localization_msgs::msg::TagSolution::ConstSh
     // now send it to the server
     v1::Envelope envelope;
     v1::TagSolution* proxy_msg = envelope.mutable_tag_solution();
-    *proxy_msg->mutable_stamp() = offsetBy(toProto(msg->header.stamp), clock_offset_sec_);
+    *proxy_msg->mutable_stamp() = toServerTime(msg->header.stamp);
     proxy_msg->set_camera_serial(msg->header.frame_id);
     proxy_msg->mutable_tag_ids()->Add(msg->detected_tags.begin(), msg->detected_tags.end());
 
@@ -198,19 +205,87 @@ void ProxyClientNode::autosnapCb(const v1::AutoSnapshot& msg) {
     snapshot_resp_ = snapshot_client_->async_send_request(request).share();
 }
 
+void ProxyClientNode::sendSyncRequest() {
+    v1::Envelope envelope;
+    v1::TimesyncRequest* sync_req = envelope.mutable_timesync_request();
+
+    const rclcpp::Time send_time = get_clock()->now();
+    const int32_t req_id = next_sync_req_id_;
+    next_sync_req_id_ = next_sync_req_id_ == std::numeric_limits<int32_t>::max() ? 1 : next_sync_req_id_ + 1;
+
+    sync_req->set_req_id(req_id);
+    *sync_req->mutable_client_send() = toProto(send_time);
+    udp_server_->send(envelope);
+
+    // Remember the request so the response can be matched to it. Anything older than the last few
+    // requests would fail the round trip check anyway.
+    pending_syncs_.push_back({ req_id, toSec(sync_req->client_send()) });
+    while (pending_syncs_.size() > 8) {
+        pending_syncs_.pop_front();
+    }
+
+    RCLCPP_DEBUG(get_logger(), "Sent clock sync request %d", req_id);
+}
+
 void ProxyClientNode::syncResponseCb(const v1::TimesyncResponse& msg) {
-    const double client_time_at_recv = get_clock()->now().seconds();
+    const double client_recv = get_clock()->now().seconds();
 
-    // recover the client and server time from the response
-    const double client_at_send = toSec(msg.client_send());
-    const double server_time = toSec(msg.server_recv());
+    // Only trust responses to requests we sent recently, and only once each
+    auto pending = std::find_if(pending_syncs_.begin(), pending_syncs_.end(),
+                                [&msg](const PendingSync& p) { return p.req_id == msg.req_id(); });
+    if (pending == pending_syncs_.end()) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                             "Dropped clock sync response %d with no matching request (stale or duplicate)",
+                             msg.req_id());
+        return;
+    }
+    const double client_send = pending->client_send_sec;
+    pending_syncs_.erase(pending);
 
-    // compute the clock offset using the round trip time method
-    const double half_rtt = (client_time_at_recv - client_at_send) / 2.0;
-    clock_offset_sec_ = server_time - (client_at_send + half_rtt);
+    if (std::abs(toSec(msg.client_send()) - client_send) > 1e-6) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                             "Dropped clock sync response %d whose echoed send time does not match the request",
+                             msg.req_id());
+        return;
+    }
 
-    RCLCPP_INFO_STREAM(get_logger(), std::setprecision(std::numeric_limits<double>::max_digits10)
-                                         << "Computed new sync offset: " << clock_offset_sec_);
+    const double server_recv = toSec(msg.server_recv());
+    const ClockServo::SampleResult result = clock_servo_->addSample(client_send, server_recv, client_recv);
+
+    switch (result) {
+        case ClockServo::SampleResult::kAccepted:
+        case ClockServo::SampleResult::kStepped:
+            last_good_sync_time_ = get_clock()->now();
+            break;
+        default:
+            break;
+    }
+
+    if (result == ClockServo::SampleResult::kStepped) {
+        RCLCPP_INFO_STREAM(get_logger(), std::setprecision(std::numeric_limits<double>::max_digits10)
+                                             << "Clock sync stepped offset to " << clock_servo_->offsetAt(client_recv)
+                                             << " s (rtt " << clock_servo_->lastRtt() * 1e3 << " ms)");
+    } else {
+        RCLCPP_DEBUG(get_logger(), "Clock sync sample %d %s: rtt %.3f ms, error %.3f ms, drift %.2f ppm",
+                     msg.req_id(), toString(result), clock_servo_->lastRtt() * 1e3, clock_servo_->lastError() * 1e3,
+                     clock_servo_->drift() * 1e6);
+    }
+    if (result == ClockServo::SampleResult::kBadRtt || result == ClockServo::SampleResult::kRttOutlier ||
+        result == ClockServo::SampleResult::kStepPending) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Rejected clock sync sample: %s (rtt %.3f ms)",
+                             toString(result), clock_servo_->lastRtt() * 1e3);
+    }
+
+    if (clock_servo_->state() != last_servo_state_) {
+        RCLCPP_INFO(get_logger(), "Clock sync %s -> %s (drift %.2f ppm)", toString(last_servo_state_),
+                    toString(clock_servo_->state()), clock_servo_->drift() * 1e6);
+        last_servo_state_ = clock_servo_->state();
+    }
+}
+
+v1::Timestamp ProxyClientNode::toServerTime(const builtin_interfaces::msg::Time& local_stamp) const {
+    const v1::Timestamp stamp = toProto(local_stamp);
+    return offsetBy(stamp, clock_servo_->offsetAt(toSec(stamp)));
 }
 
 void ProxyClientNode::camInfoCb(sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) { cam_info_ = msg; }
@@ -223,7 +298,7 @@ void ProxyClientNode::detectionsCb(vision_msgs::msg::Detection2DArray::ConstShar
 
     v1::Envelope envelope;
     v1::PieceDetections* proxy_msg = envelope.mutable_piece_detections();
-    *proxy_msg->mutable_stamp() = offsetBy(toProto(msg->header.stamp), clock_offset_sec_);
+    *proxy_msg->mutable_stamp() = toServerTime(msg->header.stamp);
     proxy_msg->set_camera_serial(msg->header.frame_id);
 
     if (!msg->detections.empty()) {

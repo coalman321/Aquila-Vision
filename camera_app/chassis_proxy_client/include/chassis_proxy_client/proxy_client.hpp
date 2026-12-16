@@ -4,6 +4,8 @@
 #include <tf2_ros/transform_listener.hpp>
 
 #include <basin/node_core/node_core.hpp>
+#include <algorithm>
+#include <deque>
 #include <basin/node_core/node_params.hpp>
 #include <future>
 #include <geometry_msgs/msg/pose_stamped.hpp>
@@ -18,6 +20,7 @@
 #include <tf2_ros/transform_listener.hpp>
 #include <vision_msgs/msg/detection2_d_array.hpp>
 
+#include "chassis_proxy_client/clock_servo.hpp"
 #include "chassis_proxy_client/udp_server.hpp"
 #include "logging_msgs/srv/snapshot_request.hpp"
 
@@ -39,6 +42,12 @@ struct ProxyClientNodeParams : public basin::node_core::NodeParams {
 
     std::vector<std::string> class_names{};
 
+    double sync_period_sec{ 5.0 };       ///< Time between clock sync requests once locked
+    double sync_fast_period_sec{ 0.5 };  ///< Time between clock sync requests while acquiring lock
+    ///< Warn if no sync sample has been accepted for this long (the servo keeps extrapolating its drift)
+    double sync_holdover_warn_sec{ 30.0 };
+    ClockServoConfig servo{};  ///< PI servo and sample filter tuning, see ClockServoConfig
+
     ProxyClientNodeParams(rclcpp::Node* node) : basin::node_core::NodeParams(node) {
         createParam("server_addr", server_addr);
         createParam("server_port", server_port);
@@ -50,6 +59,22 @@ struct ProxyClientNodeParams : public basin::node_core::NodeParams {
 
         createParam("robot_base_frame", robot_base_frame);
         createParam("field_frame", field_frame);
+
+        createParam("sync_period_sec", sync_period_sec);
+        createParam("sync_fast_period_sec", sync_fast_period_sec);
+        createParam("sync_holdover_warn_sec", sync_holdover_warn_sec);
+        createParam("sync_servo_kp", servo.kp);
+        createParam("sync_servo_ki", servo.ki);
+        createParam("sync_servo_max_drift", servo.max_drift);
+        createParam("sync_max_rtt_sec", servo.max_rtt_sec);
+        createParam("sync_rtt_outlier_margin_sec", servo.rtt_outlier_margin_sec);
+        int rtt_window = static_cast<int>(servo.rtt_window);
+        createParam("sync_rtt_window", rtt_window);
+        servo.rtt_window = static_cast<std::size_t>(std::max(rtt_window, 1));
+        createParam("sync_step_threshold_sec", servo.step_threshold_sec);
+        createParam("sync_step_confirm_count", servo.step_confirm_count);
+        createParam("sync_lock_threshold_sec", servo.lock_threshold_sec);
+        createParam("sync_lock_count", servo.lock_count);
     }
 };
 
@@ -77,6 +102,8 @@ class ProxyClientNode : public basin::node_core::NodeCore {
 
     void syncResponseCb(const v1::TimesyncResponse& msg);
 
+    void sendSyncRequest();
+
    private:
     std::unique_ptr<ProxyClientNodeParams> params_;
 
@@ -99,9 +126,21 @@ class ProxyClientNode : public basin::node_core::NodeCore {
     ///< Publisher for sending tag pose in base frame
     rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr tag_pose_pub_;
 
-    double clock_offset_sec_{ 0.0 };  ///< Estimated offset between local clock and server clock in seconds
+    /// Shifts a local stamp onto the server clock using the servo's offset at that stamp
+    v1::Timestamp toServerTime(const builtin_interfaces::msg::Time& local_stamp) const;
 
-    rclcpp::Time last_sync_time_;  ///< Last time a sync request was sent
+    struct PendingSync {
+        int32_t req_id;
+        double client_send_sec;
+    };
+
+    std::unique_ptr<ClockServo> clock_servo_;  ///< Tracks the offset from the local clock to the server clock
+    std::deque<PendingSync> pending_syncs_;    ///< Recently sent sync requests awaiting a response
+    int32_t next_sync_req_id_{ 1 };            ///< req_id for the next sync request
+
+    rclcpp::Time last_sync_time_;           ///< Last time a sync request was sent
+    rclcpp::Time last_good_sync_time_;      ///< Last time a sync sample was accepted by the servo
+    ClockServo::State last_servo_state_{};  ///< For logging state changes
 
     ///< TF2 buffer for caching transforms
     std::unique_ptr<tf2_ros::Buffer> tf_buffer_;

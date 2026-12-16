@@ -37,3 +37,31 @@ To change the protocol:
   the protobuf types above, and MW-Lib no longer carries its own copy of this client.
 - Detection angles are sent in radians, as the roboRIO side always documented, and detection
   stamps are shifted onto the roboRIO clock by the timesync offset, the same as tag solutions.
+- Clock sync runs through a PI servo ([clock_servo.hpp](include/chassis_proxy_client/clock_servo.hpp))
+  instead of overwriting the offset with each response. See [Clock sync](#clock-sync).
+
+## Clock sync
+
+`proxy_client` sends a `TimesyncRequest` every `sync_fast_period_sec` (0.5 s) until the servo locks,
+then every `sync_period_sec` (5 s). Each request carries a `req_id`, and a response is used only if
+it matches one of the last 8 requests and echoes that request's `client_send`. That drops stale,
+duplicate and unsolicited responses.
+
+Each matched round trip goes to `ClockServo`, which:
+
+1. Drops round trips that are negative or over `sync_max_rtt_sec` (50 ms), and ones more than
+   `sync_rtt_outlier_margin_sec` (2 ms) above the minimum of the last `sync_rtt_window` (16).
+   Those were most likely queued on one leg, which breaks the symmetric-delay assumption. The
+   window includes the dropped ones, so a link that stays slower raises the floor and recovers.
+2. Steps straight to the measurement on the first sample. After that, an error over
+   `sync_step_threshold_sec` (10 ms) is held back, and only `sync_step_confirm_count` (3) of them
+   in a row step the offset (the roboRIO clock really jumped).
+3. Otherwise runs a PI update: `sync_servo_kp` (0.7) of the error goes into the offset, and
+   `sync_servo_ki` (0.3) of the error over the sample interval goes into a drift estimate, clamped
+   to `sync_servo_max_drift` (500 ppm).
+
+Outgoing stamps use the offset extrapolated to the stamp itself (`offset + drift * (t - t_sample)`),
+not the value at the last sample. The servo reports locked after `sync_lock_count` (4) samples in
+a row within `sync_lock_threshold_sec` (1 ms). If nothing is accepted for `sync_holdover_warn_sec`
+(30 s), the node warns and keeps extrapolating. `:clock_servo_test` checks convergence, drift tracking
+and each rejection against a simulated drifting link.

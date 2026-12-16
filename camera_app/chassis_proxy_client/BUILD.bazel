@@ -55,6 +55,15 @@ cc_library(
     deps = ["@mwlib//:chassis_proxy_cc_proto"],
 )
 
+# PI servo and sample filter for the offset from the local clock to the roboRIO clock. Plain C++ so it
+# can be tested without ROS.
+cc_library(
+    name = "clock_servo",
+    srcs = ["src/clock_servo.cpp"],
+    hdrs = ["include/chassis_proxy_client/clock_servo.hpp"],
+    includes = ["include"],
+)
+
 # Relays detections, camera info and tag solutions to the roboRIO over UDP and takes match info,
 # snapshot requests and clock sync back. Vendored from MW-Lib's chassis_proxy_client.
 cc_binary(
@@ -72,6 +81,7 @@ cc_binary(
     }),
     includes = ["include"],
     deps = DYNAMIC_DEPENDENCIES.values() + [
+        ":clock_servo",
         ":proxy_client_msgs",
         ":udp_server",
         "//basin/core/node_core",
@@ -102,5 +112,16 @@ cc_test(
         "@protobuf",
         "@protobuf//:differencer",
         "@rules_cc//cc/runfiles",
+    ],
+)
+
+# Convergence, drift tracking and sample rejection of the clock servo against a simulated server clock.
+cc_test(
+    name = "clock_servo_test",
+    size = "small",
+    srcs = ["test/test_clock_servo.cpp"],
+    deps = [
+        ":clock_servo",
+        "@googletest//:gtest_main",
     ],
 )
