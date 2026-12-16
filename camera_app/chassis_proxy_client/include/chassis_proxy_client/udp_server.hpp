@@ -16,11 +16,11 @@ class UdpServer {
    public:
     /// Outcome of one processPackets() call
     enum class ReceiveResult {
-        kNoPacket,         ///< Nothing was waiting on the socket
-        kDispatched,       ///< A packet was parsed and its payload's handler called
-        kUnhandled,        ///< A packet was parsed but no handler is registered for its payload
-        kMalformed,        ///< A packet was not a valid Envelope and was dropped
-        kVersionMismatch,  ///< A packet's protocol_version is not ours and it was dropped
+        NO_PACKET,         ///< Nothing was waiting on the socket
+        DISPATCHED,        ///< A packet was parsed and its payload's handler called
+        UNHANDLED,         ///< A packet was parsed but no handler is registered for its payload
+        MALFORMED,         ///< A packet was not a valid Envelope and was dropped
+        VERSION_MISMATCH,  ///< A packet's protocol_version is not ours and it was dropped
     };
 
     using handler_t = std::function<void(const v1::Envelope&)>;

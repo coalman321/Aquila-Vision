@@ -32,12 +32,12 @@ ReceiveResult receive(UdpServer& server) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
     while (std::chrono::steady_clock::now() < deadline) {
         const ReceiveResult result = server.processPackets();
-        if (result != ReceiveResult::kNoPacket) {
+        if (result != ReceiveResult::NO_PACKET) {
             return result;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return ReceiveResult::kNoPacket;
+    return ReceiveResult::NO_PACKET;
 }
 
 /// Sends raw bytes to a port on localhost, bypassing UdpServer's framing
@@ -64,7 +64,7 @@ class UdpServerTest : public ::testing::Test {
     std::unique_ptr<UdpServer> coproc_;
 };
 
-TEST_F(UdpServerTest, NoPacketWhenIdle) { EXPECT_EQ(coproc_->processPackets(), ReceiveResult::kNoPacket); }
+TEST_F(UdpServerTest, NoPacketWhenIdle) { EXPECT_EQ(coproc_->processPackets(), ReceiveResult::NO_PACKET); }
 
 TEST_F(UdpServerTest, DispatchesToTheHandlerForThePayload) {
     std::optional<v1::MatchInfo> match_info;
@@ -81,7 +81,7 @@ TEST_F(UdpServerTest, DispatchesToTheHandlerForThePayload) {
     sent->set_event_name("MOKC Kansas City");
     robot_->send(envelope);
 
-    ASSERT_EQ(receive(*coproc_), ReceiveResult::kDispatched);
+    ASSERT_EQ(receive(*coproc_), ReceiveResult::DISPATCHED);
     ASSERT_TRUE(match_info.has_value());
     EXPECT_TRUE(MessageDifferencer::Equals(*match_info, *sent));
     EXPECT_FALSE(snapshot_called);
@@ -92,7 +92,7 @@ TEST_F(UdpServerTest, ReportsPayloadsWithoutAHandler) {
     envelope.mutable_auto_snapshot()->set_event_name("auto_start");
     robot_->send(envelope);
 
-    EXPECT_EQ(receive(*coproc_), ReceiveResult::kUnhandled);
+    EXPECT_EQ(receive(*coproc_), ReceiveResult::UNHANDLED);
 }
 
 TEST_F(UdpServerTest, DropsOtherProtocolVersions) {
@@ -104,7 +104,7 @@ TEST_F(UdpServerTest, DropsOtherProtocolVersions) {
     envelope.mutable_auto_snapshot()->set_event_name("auto_start");
     sendRaw(envelope.SerializeAsString(), kPortB);
 
-    EXPECT_EQ(receive(*coproc_), ReceiveResult::kVersionMismatch);
+    EXPECT_EQ(receive(*coproc_), ReceiveResult::VERSION_MISMATCH);
     EXPECT_FALSE(called);
 }
 
@@ -112,7 +112,7 @@ TEST_F(UdpServerTest, DropsMalformedPackets) {
     // The legacy hand-rolled MatchInfo framing: msg id 50, then raw bytes
     sendRaw(std::string("\x32\x2a\x05\x02\x00\x04MOKC", 10), kPortB);
 
-    EXPECT_EQ(receive(*coproc_), ReceiveResult::kMalformed);
+    EXPECT_EQ(receive(*coproc_), ReceiveResult::MALFORMED);
 }
 
 /// Each golden frame from MW-Lib must decode to the message in its .txtpb, both as protoc encoded it (which

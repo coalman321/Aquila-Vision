@@ -16,7 +16,7 @@ ClockServo::SampleResult ClockServo::addSample(double client_send, double server
     last_rtt_ = rtt;
 
     if (!(rtt >= 0.0) || rtt > config_.max_rtt_sec) {
-        return SampleResult::kBadRtt;
+        return SampleResult::BAD_RTT;
     }
 
     // Track the floor of recent round trips. Slow ones are kept in the window too, so a network that
@@ -28,18 +28,18 @@ ClockServo::SampleResult ClockServo::addSample(double client_send, double server
     const double min_rtt = *std::min_element(rtts_.begin(), rtts_.end());
 
     // A long round trip was most likely queued on one leg, which breaks the symmetric-delay assumption
-    if (state_ != State::kUnsynced && rtt > min_rtt + config_.rtt_outlier_margin_sec) {
-        return SampleResult::kRttOutlier;
+    if (state_ != State::UNSYNCED && rtt > min_rtt + config_.rtt_outlier_margin_sec) {
+        return SampleResult::RTT_OUTLIER;
     }
 
     // The server stamped the request at the midpoint of the round trip, assuming symmetric delay
     const double local_mid = client_send + rtt / 2.0;
     const double measured_offset = server_recv - local_mid;
 
-    if (state_ == State::kUnsynced) {
+    if (state_ == State::UNSYNCED) {
         step(measured_offset, local_mid);
         drift_ = 0.0;
-        return SampleResult::kStepped;
+        return SampleResult::STEPPED;
     }
 
     const double predicted = offsetAt(local_mid);
@@ -49,11 +49,11 @@ ClockServo::SampleResult ClockServo::addSample(double client_send, double server
     if (std::abs(error) > config_.step_threshold_sec) {
         lock_votes_ = 0;
         if (++step_votes_ < config_.step_confirm_count) {
-            return SampleResult::kStepPending;
+            return SampleResult::STEP_PENDING;
         }
         // Several samples agree: the server clock really moved. Keep the drift estimate, it still holds.
         step(measured_offset, local_mid);
-        return SampleResult::kStepped;
+        return SampleResult::STEPPED;
     }
     step_votes_ = 0;
 
@@ -71,18 +71,18 @@ ClockServo::SampleResult ClockServo::addSample(double client_send, double server
 
     if (std::abs(error) <= config_.lock_threshold_sec) {
         if (++lock_votes_ >= config_.lock_count) {
-            state_ = State::kLocked;
+            state_ = State::LOCKED;
         }
     } else {
         lock_votes_ = 0;
-        state_ = State::kLocking;
+        state_ = State::LOCKING;
     }
 
-    return SampleResult::kAccepted;
+    return SampleResult::ACCEPTED;
 }
 
 double ClockServo::offsetAt(double local_sec) const {
-    if (state_ == State::kUnsynced) {
+    if (state_ == State::UNSYNCED) {
         return 0.0;
     }
     return offset_ + drift_ * (local_sec - ref_time_);
@@ -96,7 +96,7 @@ std::optional<double> ClockServo::minRtt() const {
 }
 
 void ClockServo::reset() {
-    state_ = State::kUnsynced;
+    state_ = State::UNSYNCED;
     offset_ = 0.0;
     drift_ = 0.0;
     ref_time_ = 0.0;
@@ -110,7 +110,7 @@ void ClockServo::reset() {
 void ClockServo::step(double measured_offset, double local_time) {
     offset_ = measured_offset;
     ref_time_ = local_time;
-    state_ = State::kLocking;
+    state_ = State::LOCKING;
     step_votes_ = 0;
     lock_votes_ = 0;
     last_error_ = 0.0;
@@ -118,11 +118,11 @@ void ClockServo::step(double measured_offset, double local_time) {
 
 const char* toString(ClockServo::State state) {
     switch (state) {
-        case ClockServo::State::kUnsynced:
+        case ClockServo::State::UNSYNCED:
             return "unsynced";
-        case ClockServo::State::kLocking:
+        case ClockServo::State::LOCKING:
             return "locking";
-        case ClockServo::State::kLocked:
+        case ClockServo::State::LOCKED:
             return "locked";
     }
     return "unknown";
@@ -130,15 +130,15 @@ const char* toString(ClockServo::State state) {
 
 const char* toString(ClockServo::SampleResult result) {
     switch (result) {
-        case ClockServo::SampleResult::kAccepted:
+        case ClockServo::SampleResult::ACCEPTED:
             return "accepted";
-        case ClockServo::SampleResult::kStepped:
+        case ClockServo::SampleResult::STEPPED:
             return "stepped";
-        case ClockServo::SampleResult::kBadRtt:
+        case ClockServo::SampleResult::BAD_RTT:
             return "bad round trip";
-        case ClockServo::SampleResult::kRttOutlier:
+        case ClockServo::SampleResult::RTT_OUTLIER:
             return "round trip outlier";
-        case ClockServo::SampleResult::kStepPending:
+        case ClockServo::SampleResult::STEP_PENDING:
             return "step pending";
     }
     return "unknown";

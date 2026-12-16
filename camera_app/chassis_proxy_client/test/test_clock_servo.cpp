@@ -54,7 +54,7 @@ double run(ClockServo& servo, SimulatedLink& link, double start, int count, doub
 
 TEST(ClockServo, ReportsZeroOffsetUntilFirstSample) {
     ClockServo servo;
-    EXPECT_EQ(servo.state(), State::kUnsynced);
+    EXPECT_EQ(servo.state(), State::UNSYNCED);
     EXPECT_DOUBLE_EQ(servo.offsetAt(1234.0), 0.0);
 }
 
@@ -62,8 +62,8 @@ TEST(ClockServo, FirstSampleStepsToTheMeasurement) {
     ClockServo servo;
     SimulatedLink link(3.25, 0.0);
 
-    EXPECT_EQ(link.exchange(servo, 1000.0, 0.001, 0.001), SampleResult::kStepped);
-    EXPECT_EQ(servo.state(), State::kLocking);
+    EXPECT_EQ(link.exchange(servo, 1000.0, 0.001, 0.001), SampleResult::STEPPED);
+    EXPECT_EQ(servo.state(), State::LOCKING);
     EXPECT_NEAR(servo.offsetAt(1000.001), 3.25, 1e-9);
 }
 
@@ -73,7 +73,7 @@ TEST(ClockServo, ConvergesAndTracksDrift) {
 
     const double t = run(servo, link, 1000.0, 200);
 
-    EXPECT_EQ(servo.state(), State::kLocked);
+    EXPECT_EQ(servo.state(), State::LOCKED);
     EXPECT_NEAR(servo.drift(), 100e-6, 10e-6);
     // Between samples the drift term keeps the estimate on track
     EXPECT_NEAR(servo.offsetAt(t), link.trueOffset(t), 100e-6);
@@ -86,7 +86,7 @@ TEST(ClockServo, WorksAtEpochScaleTimes) {
 
     const double t = run(servo, link, 1.8e9, 200);
 
-    EXPECT_EQ(servo.state(), State::kLocked);
+    EXPECT_EQ(servo.state(), State::LOCKED);
     EXPECT_NEAR(servo.offsetAt(t), link.trueOffset(t), 100e-6);
 }
 
@@ -97,7 +97,7 @@ TEST(ClockServo, SmoothsMeasurementNoise) {
 
     // A sample with a 0.4 ms asymmetry shifts the estimate by only part of it
     const double before = servo.offsetAt(t);
-    EXPECT_EQ(link.exchange(servo, t, 0.0007, 0.0003), SampleResult::kAccepted);
+    EXPECT_EQ(link.exchange(servo, t, 0.0007, 0.0003), SampleResult::ACCEPTED);
     const double moved = servo.offsetAt(t) - before;
     EXPECT_GT(std::abs(moved), 0.0);
     EXPECT_LT(std::abs(moved), 0.0002);
@@ -109,8 +109,8 @@ TEST(ClockServo, RejectsImpossibleAndSlowRoundTrips) {
     const double t = run(servo, link, 1000.0, 20);
     const double before = servo.offsetAt(t);
 
-    EXPECT_EQ(servo.addSample(t, t + 1.0, t - 0.001), SampleResult::kBadRtt);
-    EXPECT_EQ(link.exchange(servo, t, 0.030, 0.030), SampleResult::kBadRtt);
+    EXPECT_EQ(servo.addSample(t, t + 1.0, t - 0.001), SampleResult::BAD_RTT);
+    EXPECT_EQ(link.exchange(servo, t, 0.030, 0.030), SampleResult::BAD_RTT);
     EXPECT_DOUBLE_EQ(servo.offsetAt(t), before);
 }
 
@@ -121,7 +121,7 @@ TEST(ClockServo, RejectsQueuedRoundTrip) {
     const double before = servo.offsetAt(t);
 
     // 10 ms of queueing on the way back: within max_rtt but far above the recent floor
-    EXPECT_EQ(link.exchange(servo, t, 0.0005, 0.0105), SampleResult::kRttOutlier);
+    EXPECT_EQ(link.exchange(servo, t, 0.0005, 0.0105), SampleResult::RTT_OUTLIER);
     EXPECT_DOUBLE_EQ(servo.offsetAt(t), before);
 }
 
@@ -135,7 +135,7 @@ TEST(ClockServo, AdaptsWhenTheLinkStaysSlower) {
     // The link settles at 5 ms per leg. Samples are dropped until the fast round trips leave the window.
     int accepted = 0;
     for (int i = 0; i < 20; ++i, t += 1.0) {
-        if (link.jittered(servo, t, 0.005) == SampleResult::kAccepted) {
+        if (link.jittered(servo, t, 0.005) == SampleResult::ACCEPTED) {
             ++accepted;
         }
     }
@@ -150,13 +150,13 @@ TEST(ClockServo, HoldsBackASingleLargeError) {
     const double before = servo.offsetAt(t);
 
     // A bogus server stamp 0.5 s off with a normal round trip
-    EXPECT_EQ(servo.addSample(t, t + 0.0005 + link.trueOffset(t) + 0.5, t + 0.001), SampleResult::kStepPending);
+    EXPECT_EQ(servo.addSample(t, t + 0.0005 + link.trueOffset(t) + 0.5, t + 0.001), SampleResult::STEP_PENDING);
     EXPECT_DOUBLE_EQ(servo.offsetAt(t), before);
     t += 1.0;
 
     // Normal samples after it are accepted and the vote resets, so no step ever happens
     for (int i = 0; i < 5; ++i, t += 1.0) {
-        EXPECT_EQ(link.jittered(servo, t), SampleResult::kAccepted);
+        EXPECT_EQ(link.jittered(servo, t), SampleResult::ACCEPTED);
     }
     EXPECT_NEAR(servo.offsetAt(t), link.trueOffset(t), 100e-6);
 }
@@ -168,17 +168,17 @@ TEST(ClockServo, StepsOnceAServerClockJumpIsConfirmed) {
     const double drift_before = servo.drift();
 
     link.stepServer(2.0);
-    EXPECT_EQ(link.jittered(servo, t), SampleResult::kStepPending);
+    EXPECT_EQ(link.jittered(servo, t), SampleResult::STEP_PENDING);
     t += 1.0;
-    EXPECT_EQ(link.jittered(servo, t), SampleResult::kStepPending);
+    EXPECT_EQ(link.jittered(servo, t), SampleResult::STEP_PENDING);
     t += 1.0;
-    EXPECT_EQ(link.jittered(servo, t), SampleResult::kStepped);
-    EXPECT_EQ(servo.state(), State::kLocking);
+    EXPECT_EQ(link.jittered(servo, t), SampleResult::STEPPED);
+    EXPECT_EQ(servo.state(), State::LOCKING);
     EXPECT_DOUBLE_EQ(servo.drift(), drift_before);
     EXPECT_NEAR(servo.offsetAt(t), link.trueOffset(t), 100e-6);
 
     t = run(servo, link, t + 1.0, 20);
-    EXPECT_EQ(servo.state(), State::kLocked);
+    EXPECT_EQ(servo.state(), State::LOCKED);
 }
 
 TEST(ClockServo, ClampsDrift) {
@@ -197,7 +197,7 @@ TEST(ClockServo, ResetReturnsToUnsynced) {
     run(servo, link, 1000.0, 10);
 
     servo.reset();
-    EXPECT_EQ(servo.state(), State::kUnsynced);
+    EXPECT_EQ(servo.state(), State::UNSYNCED);
     EXPECT_DOUBLE_EQ(servo.offsetAt(1100.0), 0.0);
     EXPECT_FALSE(servo.minRtt().has_value());
 }

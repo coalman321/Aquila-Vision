@@ -4,7 +4,6 @@
 #include <tf2_ros/transform_listener.hpp>
 
 #include <basin/node_core/node_core.hpp>
-#include <algorithm>
 #include <deque>
 #include <basin/node_core/node_params.hpp>
 #include <future>
@@ -68,9 +67,7 @@ struct ProxyClientNodeParams : public basin::node_core::NodeParams {
         createParam("sync_servo_max_drift", servo.max_drift);
         createParam("sync_max_rtt_sec", servo.max_rtt_sec);
         createParam("sync_rtt_outlier_margin_sec", servo.rtt_outlier_margin_sec);
-        int rtt_window = static_cast<int>(servo.rtt_window);
-        createParam("sync_rtt_window", rtt_window);
-        servo.rtt_window = static_cast<std::size_t>(std::max(rtt_window, 1));
+        createParam("sync_rtt_window", servo.rtt_window);
         createParam("sync_step_threshold_sec", servo.step_threshold_sec);
         createParam("sync_step_confirm_count", servo.step_confirm_count);
         createParam("sync_lock_threshold_sec", servo.lock_threshold_sec);

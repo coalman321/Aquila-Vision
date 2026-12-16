@@ -219,6 +219,22 @@ cc_test(
     ],
 )
 
+# Unsigned (size_t) parameter support in NodeParams. No main() of its own; the fixture inits rclcpp.
+cc_test(
+    name = "node_core_node_params_test",
+    size = "small",
+    srcs = ["test/test_node_params.cpp"],
+    dynamic_deps = select({
+        ":dynamic_mode_off": [],
+        ":rmw_dynamic": [":transitive_dynamic_deps"],
+        "//conditions:default": [],
+    }),
+    deps = NODE_CORE_DYNAMIC_DEPENDENCIES.values() + [
+        ":node_core",
+        "@rosdistro//cc:googletest",
+    ],
+)
+
 # test_rate_monitor.cpp has no main() of its own either.
 cc_test(
     name = "node_core_rate_monitor_test",

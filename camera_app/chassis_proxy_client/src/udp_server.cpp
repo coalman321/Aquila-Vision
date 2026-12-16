@@ -69,28 +69,28 @@ UdpServer::ReceiveResult UdpServer::processPackets() {
     ssize_t received = recvfrom(socket_fd_, data.data(), data.size(), 0, (struct sockaddr *)&cliaddr, &cli_len);
 
     if (received < 0 && (errno == EWOULDBLOCK || errno == EAGAIN)) {
-        return ReceiveResult::kNoPacket;
+        return ReceiveResult::NO_PACKET;
     } else if (received < 0) {
         throw std::system_error(errno, std::system_category(), "socket read failed");
     }
 
     v1::Envelope envelope;
     if (!envelope.ParseFromArray(data.data(), static_cast<int>(received))) {
-        return ReceiveResult::kMalformed;
+        return ReceiveResult::MALFORMED;
     }
 
     if (envelope.protocol_version() != v1::PROTOCOL_VERSION_CURRENT) {
-        return ReceiveResult::kVersionMismatch;
+        return ReceiveResult::VERSION_MISMATCH;
     }
 
     // fire the correct callback
     auto it = handlers_.find(envelope.payload_case());
     if (it == handlers_.end()) {
-        return ReceiveResult::kUnhandled;
+        return ReceiveResult::UNHANDLED;
     }
     it->second(envelope);
 
-    return ReceiveResult::kDispatched;
+    return ReceiveResult::DISPATCHED;
 }
 
 void UdpServer::registerHandler(v1::Envelope::PayloadCase payload, handler_t handler) {

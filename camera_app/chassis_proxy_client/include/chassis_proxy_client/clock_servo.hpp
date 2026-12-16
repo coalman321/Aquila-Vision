@@ -45,17 +45,17 @@ struct ClockServoConfig {
 class ClockServo {
    public:
     enum class State {
-        kUnsynced,  ///< No sample accepted yet; offsetAt() returns 0
-        kLocking,   ///< Tracking, but errors have not settled under lock_threshold_sec yet
-        kLocked,    ///< lock_count consecutive samples within lock_threshold_sec
+        UNSYNCED,  ///< No sample accepted yet; offsetAt() returns 0
+        LOCKING,   ///< Tracking, but errors have not settled under lock_threshold_sec yet
+        LOCKED,    ///< lock_count consecutive samples within lock_threshold_sec
     };
 
     enum class SampleResult {
-        kAccepted,     ///< Fed to the PI loop
-        kStepped,      ///< Offset was reset to the measurement (first sample, or a confirmed step)
-        kBadRtt,       ///< Negative or over max_rtt_sec round trip
-        kRttOutlier,   ///< Round trip well above the recent minimum
-        kStepPending,  ///< Large error held back until step_confirm_count confirms it
+        ACCEPTED,      ///< Fed to the PI loop
+        STEPPED,       ///< Offset was reset to the measurement (first sample, or a confirmed step)
+        BAD_RTT,       ///< Negative or over max_rtt_sec round trip
+        RTT_OUTLIER,   ///< Round trip well above the recent minimum
+        STEP_PENDING,  ///< Large error held back until step_confirm_count confirms it
     };
 
     explicit ClockServo(const ClockServoConfig& config = {});
@@ -77,7 +77,7 @@ class ClockServo {
     /// Smallest round trip in the current window, or nullopt before any sample
     std::optional<double> minRtt() const;
 
-    /// Drops all state, back to kUnsynced
+    /// Drops all state, back to UNSYNCED
     void reset();
 
    private:
@@ -85,7 +85,7 @@ class ClockServo {
 
     ClockServoConfig config_;
 
-    State state_{ State::kUnsynced };
+    State state_{ State::UNSYNCED };
     double offset_{ 0.0 };    ///< Offset at ref_time_
     double drift_{ 0.0 };     ///< d(offset)/d(local time)
     double ref_time_{ 0.0 };  ///< Local time offset_ applies at

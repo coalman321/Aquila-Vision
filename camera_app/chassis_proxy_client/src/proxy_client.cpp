@@ -57,17 +57,17 @@ void ProxyClientNode::onTick() {
     // Called periodically by the base class tick timer
     try {
         switch (udp_server_->processPackets()) {
-            case UdpServer::ReceiveResult::kMalformed:
+            case UdpServer::ReceiveResult::MALFORMED:
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                                      "Dropped a proxy packet that is not a valid Envelope");
                 break;
-            case UdpServer::ReceiveResult::kVersionMismatch:
+            case UdpServer::ReceiveResult::VERSION_MISMATCH:
                 RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
                                      "Dropped a proxy packet with an unsupported protocol_version (expected %d); "
                                      "is the robot running the same MW-Lib release this build pins?",
                                      v1::PROTOCOL_VERSION_CURRENT);
                 break;
-            case UdpServer::ReceiveResult::kUnhandled:
+            case UdpServer::ReceiveResult::UNHANDLED:
                 RCLCPP_DEBUG(get_logger(), "Ignored a proxy packet with no registered handler");
                 break;
             default:
@@ -82,14 +82,14 @@ void ProxyClientNode::onTick() {
 
     // Periodically send clock sync requests to keep the servo fed. Poll faster until it locks.
     const rclcpp::Time now = get_clock()->now();
-    const double sync_period = clock_servo_->state() == ClockServo::State::kLocked ? params_->sync_period_sec
+    const double sync_period = clock_servo_->state() == ClockServo::State::LOCKED ? params_->sync_period_sec
                                                                                     : params_->sync_fast_period_sec;
     if (udp_server_ && (now - last_sync_time_).seconds() >= sync_period) {
         sendSyncRequest();
         last_sync_time_ = now;
     }
 
-    if (clock_servo_->state() != ClockServo::State::kUnsynced &&
+    if (clock_servo_->state() != ClockServo::State::UNSYNCED &&
         (now - last_good_sync_time_).seconds() > params_->sync_holdover_warn_sec) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 10000,
                              "No clock sync sample accepted for %.1f s; extrapolating offset from drift %.2f ppm",
@@ -253,15 +253,15 @@ void ProxyClientNode::syncResponseCb(const v1::TimesyncResponse& msg) {
     const ClockServo::SampleResult result = clock_servo_->addSample(client_send, server_recv, client_recv);
 
     switch (result) {
-        case ClockServo::SampleResult::kAccepted:
-        case ClockServo::SampleResult::kStepped:
+        case ClockServo::SampleResult::ACCEPTED:
+        case ClockServo::SampleResult::STEPPED:
             last_good_sync_time_ = get_clock()->now();
             break;
         default:
             break;
     }
 
-    if (result == ClockServo::SampleResult::kStepped) {
+    if (result == ClockServo::SampleResult::STEPPED) {
         RCLCPP_INFO_STREAM(get_logger(), std::setprecision(std::numeric_limits<double>::max_digits10)
                                              << "Clock sync stepped offset to " << clock_servo_->offsetAt(client_recv)
                                              << " s (rtt " << clock_servo_->lastRtt() * 1e3 << " ms)");
@@ -270,8 +270,8 @@ void ProxyClientNode::syncResponseCb(const v1::TimesyncResponse& msg) {
                      msg.req_id(), toString(result), clock_servo_->lastRtt() * 1e3, clock_servo_->lastError() * 1e3,
                      clock_servo_->drift() * 1e6);
     }
-    if (result == ClockServo::SampleResult::kBadRtt || result == ClockServo::SampleResult::kRttOutlier ||
-        result == ClockServo::SampleResult::kStepPending) {
+    if (result == ClockServo::SampleResult::BAD_RTT || result == ClockServo::SampleResult::RTT_OUTLIER ||
+        result == ClockServo::SampleResult::STEP_PENDING) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000, "Rejected clock sync sample: %s (rtt %.3f ms)",
                              toString(result), clock_servo_->lastRtt() * 1e3);
     }
