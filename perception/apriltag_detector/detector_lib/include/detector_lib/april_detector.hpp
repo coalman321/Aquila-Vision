@@ -10,6 +10,7 @@
 #include <rclcpp/logging.hpp>
 
 #include "detector_lib/detector_common.hpp"
+#include "detector_lib/pose_covariance.hpp"
 
 namespace frc971::apriltag {
 class GpuDetector;
@@ -20,7 +21,23 @@ namespace landmark_detector {
 struct AprilTagDetection {
     std::map<int, std::vector<cv::Point2d>> tag_corners;         ///< the information about each of the four tag corners
     Eigen::Isometry3d tag_pose = Eigen::Isometry3d::Identity();  ///< The 3d transform between the camera and tag
+    /// Single tag mode only: reprojection error of the chosen pose over that of the other IPPE_SQUARE solution.
+    /// Near 0 is unambiguous, near 1 means the orientation can't be trusted.
+    double ambiguity = 0.0;
+    /// Multitag mode only: covariance of the camera's pose in the field, see cameraPoseCovariance
+    std::optional<PoseCovariance> pose_covariance;
 };
+
+struct SquareTagSolution {
+    Eigen::Isometry3d cam_to_tag = Eigen::Isometry3d::Identity();  ///< Solved camera to tag transform
+    double ambiguity = 0.0;                                        ///< See AprilTagDetection::ambiguity
+};
+
+enum class DetectorMode {
+    SINGLE_TAG,
+    MULTITAG,
+    SINGLE_MULTI
+}
 
 class Corners3d {
    public:
@@ -45,7 +62,9 @@ class AprilDetect {
    public:
     /// @brief
     /// @param cfg
-    AprilDetect(CameraConfig cfg, bool use_multitag = false);
+    /// @param use_multitag solve one camera pose from every known tag, rather than each tag's own pose
+    /// @param corner_noise_px floor on the corner noise assumed by the multitag pose covariance
+    AprilDetect(CameraConfig cfg, bool use_multitag = false, double corner_noise_px = 0.5);
 
     /// @brief Gets a list of tag detections in a given image
     /// @param image_ptr the image to detect on. should already be in GPU memory as a single channel gray image
@@ -90,6 +109,13 @@ class AprilDetect {
     std::optional<Eigen::Isometry3d> getTagTransform(const std::vector<cv::Point2d> &image_points,
                                                      const std::vector<cv::Point3d> &tag_points);
 
+    /// @brief Solves a single square tag's pose with IPPE_SQUARE
+    /// @param image_points the four detected corners, in detector order
+    /// @param tag_size the size of the tag edge length
+    /// @return the camera to tag transform and its ambiguity, or nullopt if no pose could be solved
+    std::optional<SquareTagSolution> getSquareTagTransform(const std::vector<cv::Point2d> &image_points,
+                                                           double tag_size);
+
     std::vector<cv::Point2d> getImagePoints(const apriltag_detection_t *detection);
 
     std::shared_ptr<frc971::apriltag::GpuDetector> detector_;  ///< Handle used to interface with the detector library.
@@ -99,6 +125,7 @@ class AprilDetect {
     cv::Mat intrinsic_mat_;  ///< Camera intrinsics matrix for solvePNP
 
     bool use_multitag_;  ///< Whether to use the multitag detector or not
+    double corner_noise_px_;  ///< Floor on the corner noise for the multitag pose covariance
 
     std::map<int, Corners3d> tag_corners_cache_;  ///< Cache of 3d tag corners for different tag IDs
 

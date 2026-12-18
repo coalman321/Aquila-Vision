@@ -19,7 +19,8 @@ namespace landmark_detector {
 
 // Forward function declarations
 
-AprilDetect::AprilDetect(CameraConfig cfg, bool use_multitag) : cfg_(cfg), use_multitag_(use_multitag) {
+AprilDetect::AprilDetect(CameraConfig cfg, bool use_multitag, double corner_noise_px)
+    : cfg_(cfg), use_multitag_(use_multitag), corner_noise_px_(corner_noise_px) {
     // Explicitly set CUDA device to avoid "invalid device ordinal" errors
     // This is critical for containerized environments and multi-GPU systems
     cudaSetDevice(0);
@@ -105,11 +106,13 @@ std::vector<AprilTagDetection> AprilDetect::detectCommon() {
             detection.tag_corners.emplace(gpu_detection->id, tag_corners_2d_);
 
             std::vector<cv::Point3d> tag_corners_3d_ = tag_corners_cache_.at(-1).getCorners();
-            std::optional<Eigen::Isometry3d> tag_pose = getTagTransform(tag_corners_2d_, tag_corners_3d_);
-            if (!tag_pose) {
+            const double tag_size = cv::norm(tag_corners_3d_.at(1) - tag_corners_3d_.at(0));
+            std::optional<SquareTagSolution> solution = getSquareTagTransform(tag_corners_2d_, tag_size);
+            if (!solution) {
                 continue;
             }
-            detection.tag_pose = *tag_pose;
+            detection.tag_pose = solution->cam_to_tag;
+            detection.ambiguity = solution->ambiguity;
 
             // Push the detection into the output data
             detections.push_back(detection);
@@ -178,6 +181,8 @@ std::vector<AprilTagDetection> AprilDetect::detectCommon() {
 
             // https://docs.opencv.org/4.x/d5/d1f/calib3d_solvePnP.html
             detection.tag_pose = map_to_cam->inverse();
+            detection.pose_covariance = cameraPoseCovariance(*map_to_cam, tag_points, image_points, intrinsic_mat_,
+                                                             dist_coeffs_, corner_noise_px_);
         }
 
         detections.push_back(detection);
@@ -203,6 +208,8 @@ std::optional<Eigen::Isometry3d> AprilDetect::getTagTransform(const std::vector<
     cv::Mat t_vec(3, 1, cv::DataType<double>::type, 0.0);
     try {
         cv::solvePnP(tag_points, image_points, intrinsic_mat_, dist_coeffs_, r_vec, t_vec, false, cv::SOLVEPNP_SQPNP);
+        // the covariance assumes the pose is at the reprojection error's minimum
+        cv::solvePnPRefineLM(tag_points, image_points, intrinsic_mat_, dist_coeffs_, r_vec, t_vec);
     } catch (const cv::Exception &e) {
         // SQPnP asserts on degenerate input, e.g. a tag only a few pixels across
         RCLCPP_WARN(logger_, "PnP failed for %lu points, skipping: %s", image_points.size(), e.what());
@@ -236,6 +243,47 @@ std::optional<Eigen::Isometry3d> AprilDetect::getTagTransform(const std::vector<
         cam_to_tag.translation().z());
 
     return cam_to_tag;
+}
+
+std::optional<SquareTagSolution> AprilDetect::getSquareTagTransform(const std::vector<cv::Point2d> &image_points,
+                                                                    double tag_size) {
+    const double h = tag_size / 2.0;
+    // IPPE_SQUARE requires exactly these points in this order
+    const std::vector<cv::Point3d> square = { { -h, h, 0 }, { h, h, 0 }, { h, -h, 0 }, { -h, -h, 0 } };
+
+    std::vector<cv::Mat> r_vecs, t_vecs;
+    std::vector<double> errors;
+    try {
+        cv::solvePnPGeneric(square, image_points, intrinsic_mat_, dist_coeffs_, r_vecs, t_vecs, false,
+                            cv::SOLVEPNP_IPPE_SQUARE, cv::noArray(), cv::noArray(), errors);
+    } catch (const cv::Exception &e) {
+        RCLCPP_WARN(logger_, "PnP failed, skipping: %s", e.what());
+        return std::nullopt;
+    }
+    if (r_vecs.empty()) {
+        return std::nullopt;
+    }
+
+    // solutions come back sorted, lowest reprojection error first
+    const double ambiguity = (errors.size() > 1 && errors[1] > 0.0) ? errors[0] / errors[1] : 0.0;
+
+    cv::Mat rot_mat;
+    cv::Rodrigues(r_vecs[0], rot_mat);
+    Eigen::Matrix3d cam_to_square;
+    Eigen::Vector3d translation;
+    cv2eigen(rot_mat, cam_to_square);
+    cv2eigen(t_vecs[0], translation);
+
+    // rows are the square's x, y and z axes in the tag frame (see Corners3d)
+    Eigen::Matrix3d tag_to_square;
+    tag_to_square << 0, 1, 0, 0, 0, -1, -1, 0, 0;
+
+    Eigen::Isometry3d cam_to_tag = Eigen::Isometry3d::Identity();
+    cam_to_tag.linear() = cam_to_square * tag_to_square;
+    cam_to_tag.translation() = translation;
+
+    RCLCPP_DEBUG(logger_, "Tag range %.2f, ambiguity %.2f", translation.norm(), ambiguity);
+    return SquareTagSolution{ cam_to_tag, ambiguity };
 }
 
 void AprilDetect::addTagToCache(int tag_id, Eigen::Isometry3d pose, double tag_size) {

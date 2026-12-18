@@ -60,6 +60,36 @@ cuda_library(
     ],
 )
 
+# First-order covariance of a solvePnP camera pose. Its own target so its test runs without a GPU.
+cc_library(
+    name = "pose_covariance",
+    srcs = ["src/pose_covariance.cpp"],
+    hdrs = ["include/detector_lib/pose_covariance.hpp"],
+    copts = ["-std=c++20"],
+    includes = ["include"],
+    deps = [
+        "@rosdistro//cc:eigen",
+        "@rosdistro//cc:opencv_library",
+    ],
+)
+
+cc_test(
+    name = "pose_covariance_test",
+    size = "small",
+    srcs = ["test/pose_covariance_test.cpp"],
+    copts = ["-std=c++20"],
+    dynamic_deps = select({
+        ":dynamic_mode_off": [],
+        ":rmw_dynamic": [":transitive_dynamic_deps"],
+        "//conditions:default": [],
+    }),
+    deps = DYNAMIC_DEPENDENCIES.values() + [
+        ":pose_covariance",
+        "@rosdistro//cc:eigen",
+        "@rosdistro//cc:googletest",
+    ],
+)
+
 # AprilDetect: runs :gpu_detector on a frame and solves each tag's (or, in multitag mode, the
 # camera's) pose with OpenCV's solvePnP.
 cc_library(
@@ -71,6 +101,7 @@ cc_library(
     includes = ["include"],
     deps = DYNAMIC_DEPENDENCIES.values() + [
         ":gpu_detector",
+        ":pose_covariance",
         "@apriltag_frc971//:apriltag",
         "@rosdistro//cc:eigen",
         "@rules_cuda//cuda:runtime",

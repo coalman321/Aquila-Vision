@@ -19,6 +19,7 @@ struct DetectorNodeParams : public basin::node_core::NodeParams {
     bool enabled{ true };
     bool is_multitag{ false };
     double tag_edge_length{ 0.1651 };
+    double corner_noise_px{ 0.5 };
 
     // Covariance settings
     std::vector<double> detect_covar{};
@@ -37,6 +38,7 @@ struct DetectorNodeParams : public basin::node_core::NodeParams {
         // Detection settings
         createDynParamCb("enabled", enabled, [this]() { reload_needed = true; });
         createDynParamCb("tag_edge_length", tag_edge_length, [this]() { reload_needed = true; });
+        createDynParamCb("corner_noise_px", corner_noise_px, [this]() { reload_needed = true; });
         createDynParamCb("is_multitag", is_multitag, [this]() { reload_needed = true; });
 
         // Covariance settings

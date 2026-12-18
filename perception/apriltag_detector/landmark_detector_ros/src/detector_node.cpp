@@ -71,7 +71,8 @@ void DetectorNode::initDetector(sensor_msgs::msg::CameraInfo::ConstSharedPtr inf
     intrinsics_cfg.height = info->height;
     intrinsics_cfg.distortion = { info->d.at(0), info->d.at(1), info->d.at(2), info->d.at(3), info->d.at(4) };
     intrinsics_cfg.intrinsics = { info->k.at(0), info->k.at(2), info->k.at(4), info->k.at(5) };
-    detector_ = std::make_unique<landmark_detector::AprilDetect>(intrinsics_cfg, params_->tag_edge_length);
+    detector_ = std::make_unique<landmark_detector::AprilDetect>(intrinsics_cfg, params_->is_multitag,
+                                                                 params_->corner_noise_px);
 
     if (params_->is_multitag) {
         RCLCPP_INFO(get_logger(), "Initializing multitag detector with edge length: %f", params_->tag_edge_length);
@@ -205,6 +206,7 @@ void DetectorNode::publishSingletagDetections(const std::vector<landmark_detecto
         detection_msg.bbox.size.z = params_->tag_edge_length;
         detection_msg.id = tag_frame_id;
         detection_msg.results.push_back(hypothesis_msg);
+        msg.detections.push_back(detection_msg);
     }
 
     RCLCPP_DEBUG(get_logger(), "Detected %lu tags", detections.size());
@@ -215,6 +217,8 @@ void DetectorNode::publishMultitagDetections(const std::vector<AprilTagDetection
                                              std_msgs::msg::Header header) {
     localization_msgs::msg::TagSolution tag_solution_msg;
     tag_solution_msg.header = header;
+    tag_solution_msg.parent_frame_id = params_->parent_frame;
+    tag_solution_msg.covariance[0] = -1.0;  // unknown until there is a covariance to report
 
     if (detections.empty()) {
         RCLCPP_INFO(get_logger(), "No multitag solution");
@@ -224,6 +228,15 @@ void DetectorNode::publishMultitagDetections(const std::vector<AprilTagDetection
         AprilTagDetection first_detection = detections.front();
         for (const auto &tag : first_detection.tag_corners) {
             tag_solution_msg.detected_tags.push_back(tag.first);
+        }
+
+        // CAM_TO_X_FWD only turns the camera's own axes, so the covariance in the field frame is unchanged
+        if (first_detection.pose_covariance) {
+            for (size_t row = 0; row < 6; row++) {
+                for (size_t col = 0; col < 6; col++) {
+                    tag_solution_msg.covariance[row * 6 + col] = (*first_detection.pose_covariance)(row, col);
+                }
+            }
         }
 
         tag_solution_msg.pose = convertTagPose(first_detection.tag_pose * CAM_TO_X_FWD);

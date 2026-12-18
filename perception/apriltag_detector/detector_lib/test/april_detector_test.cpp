@@ -7,6 +7,10 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
+#include <Eigen/Core>
+#include <opencv2/calib3d.hpp>
+#include <opencv2/core/eigen.hpp>
+
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -100,6 +104,20 @@ TEST_F(AprilDetectorTest, DetectsRenderedTag) {
     }
 
     EXPECT_NEAR(detections[0].tag_pose.translation().norm(), expected_range, 0.01);
+
+    // The pose must put each of the tag's corners back on the matching detected corner, which catches a
+    // wrong corner order or axis mapping that range alone would not.
+    cv::Mat rot_mat, r_vec, t_vec;
+    cv::eigen2cv(Eigen::Matrix3d(detections[0].tag_pose.rotation()), rot_mat);
+    cv::eigen2cv(Eigen::Vector3d(detections[0].tag_pose.translation()), t_vec);
+    cv::Rodrigues(rot_mat, r_vec);
+    const cv::Matx33d intrinsics(kFocalLength, 0, kWidth / 2.0, 0, kFocalLength, kHeight / 2.0, 0, 0, 1);
+    std::vector<cv::Point2d> reprojected;
+    cv::projectPoints(landmark_detector::Corners3d(Eigen::Isometry3d::Identity(), tag_size).getCorners(), r_vec,
+                      t_vec, intrinsics, cv::noArray(), reprojected);
+    for (size_t i = 0; i < corners.size(); i++) {
+        EXPECT_LT(cv::norm(reprojected[i] - corners[i]), 2.0) << "corner " << i;
+    }
 }
 
 TEST_F(AprilDetectorTest, EmptyImageHasNoDetections) {
