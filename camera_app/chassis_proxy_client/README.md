@@ -37,3 +37,70 @@ To change the protocol:
   the protobuf types above, and MW-Lib no longer carries its own copy of this client.
 - Detection angles are sent in radians, as the roboRIO side always documented, and detection
   stamps are shifted onto the roboRIO clock by the timesync offset, the same as tag solutions.
+- An auto-snapshot stop names the snapshot its start created, by event. Previously each stop was
+  given a new timestamped name, which the logger rejected, so auto-snapshots never stopped.
+- Clock sync runs through a PI servo ([clock_servo.hpp](include/chassis_proxy_client/clock_servo.hpp))
+  instead of overwriting the offset with each response. See [Clock sync](#clock-sync).
+
+## Clock sync
+
+`proxy_client` sends a `TimesyncRequest` every `sync.fast_period_sec` (0.5 s) until the servo locks,
+then every `sync.period_sec` (1 s). Each request carries a `req_id`, and a response is used only if
+it matches one of the last 8 requests and echoes that request's `client_send`. That drops stale,
+duplicate and unsolicited responses.
+
+Each matched round trip goes to `ClockServo`, which:
+
+1. Drops round trips that are negative or over `sync.max_rtt_sec` (50 ms), and ones more than
+   `sync.rtt_outlier_margin_sec` (2 ms) above the minimum of the last `sync.rtt_window` (16).
+   Those were most likely queued on one leg, which breaks the symmetric-delay assumption. The
+   window includes the dropped ones, so a link that stays slower raises the floor and recovers.
+2. Steps straight to the measurement on the first sample. After that, an error over
+   `sync.step_threshold_sec` (10 ms) is held back, and only `sync.step_confirm_count` (3) of them
+   in a row step the offset (the roboRIO clock really jumped).
+3. Otherwise runs a PI update: `sync.kp` (0.7) of the error goes into the offset, and
+   `sync.ki` (0.3) of the error over the sample interval goes into a drift estimate, clamped
+   to `sync.max_drift` (500 ppm).
+
+Outgoing stamps use the offset extrapolated to the stamp itself (`offset + drift * (t - t_sample)`),
+not the value at the last sample. The servo reports locked after `sync.lock_count` (4) samples in
+a row within `sync.lock_threshold_sec` (1 ms). If samples stop, it keeps extrapolating from the last
+offset and drift. `:clock_servo_test` checks convergence, drift tracking
+and each rejection against a simulated drifting link.
+
+## Faults
+
+`proxy_client` raises these under fault system `chassis_proxy_client`, re-sent every tick with a 1 s
+time of validity, so each clears about a second after its condition does. `send_failed` is
+debounced both ways. The last two are for operations that happen irregularly, so they stay raised
+from a failure until the next success rather than clearing on a timer:
+
+| Fault | Raised while |
+|---|---|
+| `robot_link_lost` | No valid envelope has arrived for `link.timeout_sec` (3 s), or the UDP socket is not open. Envelopes with no registered handler still count. If packets are arriving but dropped for a `protocol_version` mismatch, the description says so. |
+| `timesync_not_synced` | No sample accepted yet, the newest accepted sample is older than `sync.max_sample_age_sec` (3 s), or the servo has been out of lock for `sync.unlock_settle_sec` (3 s). |
+| `send_failed` | Sends to the roboRIO have kept failing (for example, network unreachable) for `send.raise_settle_sec` (0.5 s). It clears once sends have kept succeeding for `send.clear_settle_sec` (1 s). A single result the other way restarts the wait, so one dropped send doesn't raise it and one good send doesn't clear it. Failed messages are dropped instead of the exception taking the node down. |
+| `camera_transform_missing` | The last tag solution was dropped because the TF lookup from `robot_base_frame` to the camera frame failed. |
+| `snapshot_request_failed` | The last auto-snapshot request failed. That covers: the logging service wasn't available, it rejected the request, there was no reply within `snapshot.timeout_sec` (10 s), a new request arrived before the previous one was answered, or a stop arrived for an event that never started. |
+
+Timesync responses are the roboRIO's only regular traffic (match info and snapshot requests are
+sent on events), so a lost link shows up as missing responses. Keep `link.timeout_sec` a few times
+`sync.period_sec`. A lost link raises both faults, since sync samples stop too. If the socket fails
+to open, the node retries every second. `:proxy_health_test` covers both checks.
+
+## Parameters
+
+The clock sync parameters are under `sync.` and the link timeout under `link.`, so a parameter file
+sets them as nested maps:
+
+```yaml
+proxy_client:
+  ros__parameters:
+    sync:
+      max_rtt_sec: 0.02
+      kp: 0.5
+    link:
+      timeout_sec: 2.0
+    snapshot:
+      timeout_sec: 5.0
+```

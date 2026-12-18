@@ -54,7 +54,7 @@ def generate_launch_description() -> list:
                     "server_addr": rio_ip,
                     "server_port": 5809,
                     "client_port": 5809,
-                    "tick_rate": 0.02,
+                    "core": {"tick_period": 0.02},
 
                     "detections_topic": "/camera_webserver/detections",
                     "camera_info_topic": "/camera_webserver/camera_info",

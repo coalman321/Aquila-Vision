@@ -14,7 +14,7 @@ components and nodes.
 	heartbeat sender.
 - `basin::monitor_core::HeartbeatSender` — helper for publishing
 	`process_msgs::msg::ProcessHeartbeat` and managing shutdown heartbeats.
-- `basin::node_core::NodeParams` and macros (`BASIN_PARAM`, `BASIN_DYN_PARAM`)
+- `basin::node_core::NodeParams` (`createParam`, `createDynParam`, `createDynParamCb`)
 	— helpers to declare and manage parameters (including dynamic updates).
 - `basin::node_core::Debouncer<T>` — time-stable debouncer for discrete
 	signals (limit switches, mode flags): a new value is only committed once it
@@ -35,8 +35,12 @@ intended to be linked into node implementations or component libraries.
 		heartbeat manually.
 - `include/basin/node_core/node_params.hpp`
 	- `class NodeParams` — base for managing parameter event handlers.
-	- `BASIN_PARAM` / `BASIN_DYN_PARAM` macros — convenience macros for
-		declaring parameters and wiring callbacks for dynamic updates.
+	- `createParam` / `createDynParam` / `createDynParamCb` — declare a parameter
+		with the variable's value as its default and read it back, optionally
+		updating the variable (and calling a callback) on later changes.
+		Unsigned integer types such as `size_t` work directly: they are declared
+		as int64 limited to [0, max of the type], so ROS rejects negative or
+		too-large values from parameter files and `ros2 param set`.
 - `include/basin/node_core/param_client.hpp`
 	- `class ParamClient` — blocking client for setting parameters on remote
 		ROS2 nodes. Provides methods to check node availability and set
