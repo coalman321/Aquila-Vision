@@ -60,6 +60,31 @@ cuda_library(
     ],
 )
 
+# What the detector reports for a tag. Its own target so the pose solvers don't need the GPU code.
+cc_library(
+    name = "detected_tag",
+    hdrs = ["include/detector_lib/detected_tag.hpp"],
+    includes = ["include"],
+    deps = ["@rosdistro//cc:opencv_library"],
+)
+
+# AprilDetect: runs :gpu_detector on a frame and reports the decoded tags and their corners. The poses
+# are solved from those by :tag_solver.
+cc_library(
+    name = "detector_lib",
+    srcs = ["src/april_detector.cpp"],
+    hdrs = ["include/detector_lib/april_detector.hpp"],
+    # Includes :gpu_detector's C++20 headers.
+    copts = ["-std=c++20"],
+    includes = ["include"],
+    deps = DYNAMIC_DEPENDENCIES.values() + [
+        ":gpu_detector",
+        ":detected_tag",
+        "@apriltag_frc971//:apriltag",
+        "@rules_cuda//cuda:runtime",
+    ],
+)
+
 # First-order covariance of a solvePnP camera pose. Its own target so its test runs without a GPU.
 cc_library(
     name = "pose_covariance",
@@ -70,6 +95,20 @@ cc_library(
     deps = [
         "@rosdistro//cc:eigen",
         "@rosdistro//cc:opencv_library",
+    ],
+)
+
+# Turns detected tag corners into single tag and multitag poses. CPU only, so its test runs without a GPU.
+cc_library(
+    name = "tag_solver",
+    srcs = ["src/tag_solver.cpp"],
+    hdrs = ["include/detector_lib/tag_solver.hpp"],
+    copts = ["-std=c++20"],
+    includes = ["include"],
+    deps = DYNAMIC_DEPENDENCIES.values() + [
+        ":pose_covariance",
+        ":detected_tag",
+        "@rosdistro//cc:eigen",
     ],
 )
 
@@ -90,30 +129,31 @@ cc_test(
     ],
 )
 
-# AprilDetect: runs :gpu_detector on a frame and solves each tag's (or, in multitag mode, the
-# camera's) pose with OpenCV's solvePnP.
-cc_library(
-    name = "detector_lib",
-    srcs = ["src/april_detector.cpp"],
-    hdrs = ["include/detector_lib/april_detector.hpp"],
-    # Includes :gpu_detector's C++20 headers.
+cc_test(
+    name = "tag_solver_test",
+    size = "small",
+    srcs = ["test/tag_solver_test.cpp"],
     copts = ["-std=c++20"],
-    includes = ["include"],
+    dynamic_deps = select({
+        ":dynamic_mode_off": [],
+        ":rmw_dynamic": [":transitive_dynamic_deps"],
+        "//conditions:default": [],
+    }),
     deps = DYNAMIC_DEPENDENCIES.values() + [
-        ":gpu_detector",
-        ":pose_covariance",
-        "@apriltag_frc971//:apriltag",
+        ":tag_solver",
         "@rosdistro//cc:eigen",
-        "@rules_cuda//cuda:runtime",
+        "@rosdistro//cc:googletest",
     ],
 )
 
-# Runs the whole pipeline on a GPU. Skips unless there is a device the build has kernels for: the
-# default archs are Orin's, so on a desktop GPU run it with --config=sm86 (see .bazelrc).
+# Runs the whole detection pipeline, GPU detector then solver, on a rendered tag. Skips unless there is
+# a device the build has kernels for: the default archs are Orin's, so on a desktop GPU run it with
+# --config=sm86 (see .bazelrc).
 cc_test(
-    name = "april_detector_test",
+    name = "detection_pipeline_test",
     size = "small",
-    srcs = ["test/april_detector_test.cpp"],
+    srcs = ["test/detection_pipeline_test.cpp"],
+    copts = ["-std=c++20"],
     # Runs kernels: CI leaves "cuda" tests out on a runner without a GPU it can run them on.
     tags = ["cuda"],
     dynamic_deps = select({
@@ -122,9 +162,11 @@ cc_test(
         "//conditions:default": [],
     }),
     deps = DYNAMIC_DEPENDENCIES.values() + [
+        ":tag_solver",
         ":detector_lib",
-        "@apriltag_frc971//:apriltag",
         "//tools/cuda_test:gpu_available",
+        "@apriltag_frc971//:apriltag",
+        "@rosdistro//cc:eigen",
         "@rosdistro//cc:googletest",
         "@rules_cuda//cuda:runtime",
     ],

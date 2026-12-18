@@ -7,8 +7,9 @@
 #include <basin/node_core/node_core.hpp>
 #include <cv_bridge/cv_bridge.hpp>
 #include <detector_lib/april_detector.hpp>
+#include "detector_lib/tag_solver.hpp"
 #include <geometry_msgs/msg/transform_stamped.hpp>
-#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <image_transport/image_transport.hpp>
 #include <localization_msgs/msg/tag_solution.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -27,10 +28,16 @@ class DetectorNode : public basin::node_core::NodeCore {
 
     void detectTags(sensor_msgs::msg::Image::ConstSharedPtr image, sensor_msgs::msg::CameraInfo::ConstSharedPtr info);
 
-    void publishSingletagDetections(const std::vector<landmark_detector::AprilTagDetection> &detections,
+    /// Publishes the camera image with each detected tag's outline, corners and ID drawn on it
+    void publishDebugImage(const cv::Mat &image, const std::vector<landmark_detector::TagSolution> &detections,
+                           const std_msgs::msg::Header &header);
+
+    /// Publishes the SINGLE_TAG detections, even if there are none
+    void publishSingletagDetections(const std::vector<landmark_detector::TagSolution> &detections,
                                     std_msgs::msg::Header header);
 
-    void publishMultitagDetections(const std::vector<landmark_detector::AprilTagDetection> &detections,
+    /// Publishes the MULTI_TAG detection, even if there is none
+    void publishMultitagDetections(const std::vector<landmark_detector::TagSolution> &detections,
                                    std_msgs::msg::Header header);
 
     void onTick() override;
@@ -50,10 +57,15 @@ class DetectorNode : public basin::node_core::NodeCore {
     geometry_msgs::msg::Pose convertTagPose(const Eigen::Isometry3d &cam_to_tag);
     void updateTrackedFrames();
 
+    /// Applies a changed detector_mode param, keeping the current mode if it names none
+    void updateMode();
+
     std::unique_ptr<DetectorNodeParams> params_;
+    landmark_detector::DetectorMode mode_{ landmark_detector::DetectorMode::SINGLE_TAG };  ///< Solutions to produce
 
     std::array<double, 36u> detection_covar_;                   ///< Covariance for detections
     std::unique_ptr<landmark_detector::AprilDetect> detector_;  ///< Instance of the detector used for the last frame
+    std::unique_ptr<landmark_detector::TagSolver> solver_;      ///< Solves poses from the detector's corners
     bool detector_needs_reinit_{ false };                       ///< Flag to indicate detector needs reinitialization
     uint64_t images_received_{ 0 };                             ///< Images received since startup, for status logs
 
@@ -62,7 +74,7 @@ class DetectorNode : public basin::node_core::NodeCore {
     ///< Publisher for the 3d detections
     rclcpp::Publisher<vision_msgs::msg::Detection3DArray>::SharedPtr detection_pub_;
     rclcpp::Publisher<localization_msgs::msg::TagSolution>::SharedPtr tag_solution_pub_;
-    rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr multitag_pose_pub_;
+    rclcpp::Publisher<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr multitag_pose_pub_;
     image_transport::Publisher debug_image_pub_;  ///< Publisher for the debug images / camera stream to the dashboard
 
     // Transform tracking
