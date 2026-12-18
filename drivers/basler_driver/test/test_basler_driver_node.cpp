@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <map>
 #include <memory>
 #include <optional>
 #include <rclcpp/rclcpp.hpp>
@@ -53,7 +54,7 @@ class BaslerDriverNodeTest : public ::testing::Test {
                                                         [this](Image::ConstSharedPtr msg) { last_image_ = *msg; });
         fault_sub_ = probe_->create_subscription<FaultReport>(
             "/state/fault_report", rclcpp::QoS(20).reliable().transient_local(),
-            [this](FaultReport::ConstSharedPtr msg) { last_fault_ = *msg; });
+            [this](FaultReport::ConstSharedPtr msg) { faults_[msg->key.fault_name] = *msg; });
         executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>();
         executor_->add_node(node_);
         executor_->add_node(probe_);
@@ -109,7 +110,17 @@ class BaslerDriverNodeTest : public ::testing::Test {
     rclcpp::Subscription<FaultReport>::SharedPtr fault_sub_;
     std::unique_ptr<rclcpp::executors::SingleThreadedExecutor> executor_;
     std::optional<Image> last_image_;
-    std::optional<FaultReport> last_fault_;
+    // The latest report of each fault, by fault name.
+    std::map<std::string, FaultReport> faults_;
+
+    // Waits for a report of `fault_name` sent after this call.
+    std::optional<FaultReport> nextFault(const std::string& fault_name) {
+        faults_.erase(fault_name);
+        if (!spinUntil([this, &fault_name] { return faults_.count(fault_name) != 0; })) {
+            return std::nullopt;
+        }
+        return faults_.at(fault_name);
+    }
 };
 
 // Starts the node while the simulated camera isn't plugged in.
@@ -127,6 +138,49 @@ TEST_F(BaslerDriverNodeTest, PublishesSoftwareTriggeredFrames) {
     EXPECT_EQ(image->height, 240u);
     EXPECT_EQ(image->step, 320u);
     EXPECT_EQ(image->data.size(), 320u * 240u);
+}
+
+TEST_F(BaslerDriverNodeTest, StampsWithTheHostClockWhenTheCameraCannotLatchItsClock) {
+    // The simulated camera has no TimestampLatch, so timestamp_source "camera" falls back to ROS time.
+    EXPECT_EQ(node_->get_parameter("timestamp_source").as_string(), "camera");
+    const std::optional<Image> image = nextImage();
+    ASSERT_TRUE(image.has_value());
+    const double age = (node_->now() - rclcpp::Time(image->header.stamp)).seconds();
+    EXPECT_GE(age, 0.0);
+    EXPECT_LT(age, 2.0);
+
+    EXPECT_FALSE(set(rclcpp::Parameter("timestamp_source", std::string("host"))).successful);
+}
+
+TEST_F(BaslerDriverNodeTest, ReportsMissingIntrinsicCalibration) {
+    // No camera_info_url is given.
+    const std::optional<FaultReport> fault = nextFault("no_intrinsic_calibration");
+    ASSERT_TRUE(fault.has_value());
+    EXPECT_EQ(fault->key.fault_system, "basler_driver");
+    EXPECT_NE(fault->fault_desc.find("camera_info_url"), std::string::npos);
+}
+
+TEST_F(BaslerDriverNodeTest, ClockSyncFaultOnlyWhenStampingWithTheCameraClock) {
+    // The simulated camera can't latch its clock, so frames use the host clock and there is nothing to sync.
+    ASSERT_TRUE(nextImage().has_value());
+    spinFor(500ms);
+    EXPECT_EQ(faults_.count("clock_not_synced"), 0u);
+    EXPECT_EQ(faults_.count("camera_disconnected"), 0u);
+    EXPECT_EQ(faults_.count("camera_read_failed"), 0u);
+}
+
+TEST_F(BaslerDriverNodeTest, ReportsFramesThatCannotBeRead) {
+    ASSERT_TRUE(nextImage().has_value());
+    // Too short for the simulated camera to deliver a frame, while stale ones are dropped.
+    ASSERT_TRUE(set(rclcpp::Parameter("grab_strategy", int64_t{ 1 })).successful);
+    ASSERT_TRUE(set(rclcpp::Parameter("grab_timeout", int64_t{ 1 })).successful);
+    const std::optional<FaultReport> fault = nextFault("camera_read_failed");
+    ASSERT_TRUE(fault.has_value());
+    EXPECT_NE(fault->fault_desc.find("timed out"), std::string::npos);
+
+    // Recovers once frames can be read again.
+    ASSERT_TRUE(set(rclcpp::Parameter("grab_timeout", int64_t{ 500 })).successful);
+    EXPECT_TRUE(nextImage().has_value());
 }
 
 TEST_F(BaslerDriverNodeTest, AppliesParametersLive) {
@@ -184,10 +238,13 @@ TEST_F(BaslerDriverNodeTest, SleepingStopsImages) {
 
 TEST_F(BaslerDriverNodeLateCameraTest, ReportsMissingCameraAndConnectsWhenItAppears) {
     // The constructor returned without a camera; the node keeps running and says why.
-    ASSERT_TRUE(spinUntil([this] { return last_fault_.has_value(); }));
-    EXPECT_EQ(last_fault_->key.fault_system, "basler_driver");
-    EXPECT_EQ(last_fault_->key.fault_name, "camera_disconnected");
+    const std::optional<FaultReport> fault = nextFault("camera_disconnected");
+    ASSERT_TRUE(fault.has_value());
+    EXPECT_EQ(fault->key.fault_system, "basler_driver");
     EXPECT_FALSE(node_->has_parameter("trigger_mode"));
+    // Faults about the camera's data wait until there is a camera.
+    EXPECT_EQ(faults_.count("no_intrinsic_calibration"), 0u);
+    EXPECT_EQ(faults_.count("clock_not_synced"), 0u);
 
     // Changed while disconnected: applied once the camera connects.
     EXPECT_TRUE(set(rclcpp::Parameter("roi.width", int64_t{ 160 })).successful);

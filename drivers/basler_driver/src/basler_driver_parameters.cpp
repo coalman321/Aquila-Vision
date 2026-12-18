@@ -128,6 +128,9 @@ void BaslerDriverParameters::readFromRosParameterServer() {
     createLaunchParam("white_balance_ratio_green", white_balance_ratio_green_);
     createLaunchParam("white_balance_ratio_blue", white_balance_ratio_blue_);
     createLaunchParam("grab_strategy", grab_strategy_);
+    createLaunchParam("timestamp_source", timestamp_source_);
+    createLaunchParam("clock_sync_period", clock_sync_period_);
+    createLaunchParam("clock_sync_samples", clock_sync_samples_);
 
     validateParameterSet();
 }
@@ -162,6 +165,22 @@ void BaslerDriverParameters::validateParameterSet() {
                                                                        << " - is out of valid range (0 to 255)!"
                                                                        << "-> Will reset it to default value.");
         brightness_given_ = false;
+    }
+    if (timestamp_source_ != "camera" && timestamp_source_ != "host") {
+        RCLCPP_WARN_STREAM(LOGGER, "The specified timestamp source '" << timestamp_source_
+                                                                       << "' is neither 'camera' nor 'host'!"
+                                                                       << " -> Will use 'camera'.");
+        timestamp_source_ = "camera";
+    }
+    if (clock_sync_period_ < 0.1) {
+        RCLCPP_WARN_STREAM(LOGGER, "The specified clock sync period - " << clock_sync_period_
+                                                                         << " s - is below 0.1 s! -> Will use 1 s.");
+        clock_sync_period_ = 1.0;
+    }
+    if (clock_sync_samples_ < 1 || clock_sync_samples_ > 50) {
+        RCLCPP_WARN_STREAM(LOGGER, "The specified clock sync samples - " << clock_sync_samples_
+                                                                          << " - are not in 1..50! -> Will use 5.");
+        clock_sync_samples_ = 5;
     }
     if (exposure_search_timeout_ < 5.0) {
         RCLCPP_WARN_STREAM(LOGGER, "The specified exposure search timeout value - " << exposure_search_timeout_

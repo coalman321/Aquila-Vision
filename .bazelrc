@@ -16,9 +16,9 @@ common --credential_helper=gitlab.tuckers-workshop.xyz=%workspace%/tools/gitlab_
 common --check_direct_dependencies=off
 
 # Shared remote cache; speeds up fresh checkouts by reusing artifacts already built elsewhere.
-common --remote_cache=https://bazel.int.tuckers-workshop.xyz
-common --remote_upload_local_results=true
-common --remote_cache_compression=true
+# common --remote_cache=https://bazel.int.tuckers-workshop.xyz
+# common --remote_upload_local_results=true
+# common --remote_cache_compression=true
 
 # Critical ROS environment variables needed at build/run/test time.
 # LD_LIBRARY_PATH/DYLD_LIBRARY_PATH="lib" matters more than it looks: RMW
