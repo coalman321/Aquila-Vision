@@ -79,7 +79,7 @@ def create_pipeline(filename: os.PathLike, source_config: dict) -> list:
                     {
                         "camera_topic": "driver/image_raw",
                         "enabled": apriltag_config.get("enabled"),
-                        "is_multitag": True,
+                        "detector_mode": "MULTI_TAG",
                         "tag_edge_length": apriltag_config.get("tag_size"),
                         "parent_frame": "field",
                     }

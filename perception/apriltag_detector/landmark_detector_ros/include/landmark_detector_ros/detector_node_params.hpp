@@ -17,8 +17,11 @@ struct DetectorNodeParams : public basin::node_core::NodeParams {
     // Detection settings
     bool reload_needed{ false };
     bool enabled{ true };
-    bool is_multitag{ false };
+    /// SINGLE_TAG, MULTI_TAG or FUSED, see landmark_detector::DetectorMode. Changing it doesn't reload the detector.
+    std::string detector_mode{ "SINGLE_TAG" };
+    bool mode_changed{ false };
     double tag_edge_length{ 0.1651 };
+    double corner_noise_px{ 0.5 };
 
     // Covariance settings
     std::vector<double> detect_covar{};
@@ -37,7 +40,8 @@ struct DetectorNodeParams : public basin::node_core::NodeParams {
         // Detection settings
         createDynParamCb("enabled", enabled, [this]() { reload_needed = true; });
         createDynParamCb("tag_edge_length", tag_edge_length, [this]() { reload_needed = true; });
-        createDynParamCb("is_multitag", is_multitag, [this]() { reload_needed = true; });
+        createDynParamCb("corner_noise_px", corner_noise_px, [this]() { reload_needed = true; });
+        createDynParamCb("detector_mode", detector_mode, [this]() { mode_changed = true; });
 
         // Covariance settings
         createDynParam("detect_covar", detect_covar);

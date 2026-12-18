@@ -1,5 +1,5 @@
-// End-to-end check of the GPU detector: renders a tag36h11 tag with apriltag's own renderer onto a
-// synthetic image, runs AprilDetect on it and checks the decoded ID, the corner locations and the
+// End-to-end check of the GPU detector and the tag solver: renders a tag36h11 tag with apriltag's own renderer onto a
+// synthetic image, runs AprilDetect then TagSolver on it and checks the decoded ID, the corner locations and the
 // range from solvePnP. Skips unless there is a CUDA device whose architecture the build targets (see
 // build:sm86 in .bazelrc for a desktop GPU).
 #include <apriltag/apriltag.h>
@@ -7,12 +7,17 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
+#include <Eigen/Core>
+#include <opencv2/calib3d.hpp>
+#include <opencv2/core/eigen.hpp>
+
 #include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "detector_lib/april_detector.hpp"
+#include "detector_lib/tag_solver.hpp"
 #include "tools/cuda_test/gpu_available.h"
 
 namespace {
@@ -59,7 +64,7 @@ landmark_detector::CameraConfig Camera() {
     return cfg;
 }
 
-class AprilDetectorTest : public ::testing::Test {
+class DetectionPipelineTest : public ::testing::Test {
    protected:
     void SetUp() override {
         std::string reason;
@@ -69,7 +74,7 @@ class AprilDetectorTest : public ::testing::Test {
     }
 };
 
-TEST_F(AprilDetectorTest, DetectsRenderedTag) {
+TEST_F(DetectionPipelineTest, DetectsRenderedTag) {
     std::vector<cv::Point2d> expected_corners;
     int black_width_px = 0;
     std::vector<uint8_t> image = RenderTag(&expected_corners, &black_width_px);
@@ -77,12 +82,20 @@ TEST_F(AprilDetectorTest, DetectsRenderedTag) {
     // Single tag mode, with the tag's edge length chosen so the black square sits at 0.5 m.
     const double tag_size = 0.16;
     const double expected_range = kFocalLength * tag_size / black_width_px;
-    landmark_detector::AprilDetect detector(Camera(), /*use_multitag=*/false);
-    detector.addTagToCache(-1, Eigen::Isometry3d::Identity(), tag_size);
+    landmark_detector::AprilDetect detector(Camera());
+    const landmark_detector::CameraConfig cfg = Camera();
+    landmark_detector::TagSolver solver(
+        (cv::Mat_<double>(3, 3) << cfg.intrinsics.fx, 0, cfg.intrinsics.cx, 0, cfg.intrinsics.fy, cfg.intrinsics.cy, 0,
+         0, 1),
+        cv::Mat::zeros(5, 1, CV_64F), tag_size, 0.5);
 
-    std::vector<landmark_detector::AprilTagDetection> detections = detector.detectGrayHost(image.data());
+    const std::vector<landmark_detector::DetectedTag> tags = detector.detectGrayHost(image.data());
     ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+    ASSERT_EQ(tags.size(), 1u);
+    ASSERT_EQ(tags[0].id, kTagId);
 
+    std::vector<landmark_detector::TagSolution> detections =
+        solver.solve(landmark_detector::DetectorMode::SINGLE_TAG, tags);
     ASSERT_EQ(detections.size(), 1u);
     ASSERT_EQ(detections[0].tag_corners.size(), 1u);
     ASSERT_EQ(detections[0].tag_corners.count(kTagId), 1u);
@@ -99,13 +112,27 @@ TEST_F(AprilDetectorTest, DetectsRenderedTag) {
         EXPECT_LT(nearest, 2.0) << "no detected corner near (" << expected.x << ", " << expected.y << ")";
     }
 
-    EXPECT_NEAR(detections[0].tag_pose.translation().norm(), expected_range, 0.01);
+    EXPECT_NEAR(detections[0].pose().translation().norm(), expected_range, 0.01);
+    EXPECT_EQ(detections[0].kind, landmark_detector::SolutionKind::SINGLE_TAG);
+
+    // The pose must put each of the tag's corners back on the matching detected corner, which catches a
+    // wrong corner order or axis mapping that range alone would not.
+    cv::Mat rot_mat, r_vec, t_vec;
+    cv::eigen2cv(Eigen::Matrix3d(detections[0].pose().rotation()), rot_mat);
+    cv::eigen2cv(Eigen::Vector3d(detections[0].pose().translation()), t_vec);
+    cv::Rodrigues(rot_mat, r_vec);
+    const cv::Matx33d intrinsics(kFocalLength, 0, kWidth / 2.0, 0, kFocalLength, kHeight / 2.0, 0, 0, 1);
+    std::vector<cv::Point2d> reprojected;
+    cv::projectPoints(landmark_detector::Corners3d(Eigen::Isometry3d::Identity(), tag_size).getCorners(), r_vec,
+                      t_vec, intrinsics, cv::noArray(), reprojected);
+    for (size_t i = 0; i < corners.size(); i++) {
+        EXPECT_LT(cv::norm(reprojected[i] - corners[i]), 2.0) << "corner " << i;
+    }
 }
 
-TEST_F(AprilDetectorTest, EmptyImageHasNoDetections) {
+TEST_F(DetectionPipelineTest, EmptyImageHasNoDetections) {
     std::vector<uint8_t> image(kWidth * kHeight, 255);
-    landmark_detector::AprilDetect detector(Camera(), /*use_multitag=*/false);
-    detector.addTagToCache(-1, Eigen::Isometry3d::Identity(), 0.16);
+    landmark_detector::AprilDetect detector(Camera());
 
     EXPECT_TRUE(detector.detectGrayHost(image.data()).empty());
     EXPECT_EQ(cudaGetLastError(), cudaSuccess);

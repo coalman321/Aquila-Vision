@@ -18,7 +18,7 @@ cc_ros_library(
     name = "detector_node_msgs",
     deps = [
         "//interfaces/localization_msgs/msg:TagSolution",
-        "@geometry_msgs//msg:PoseStamped",
+        "@geometry_msgs//msg:PoseWithCovarianceStamped",
         "@geometry_msgs//msg:TransformStamped",
         "@sensor_msgs//msg:CameraInfo",
         "@sensor_msgs//msg:Image",
@@ -66,6 +66,7 @@ cc_binary(
     includes = ["include"],
     deps = DYNAMIC_DEPENDENCIES.values() + [
         ":detector_node_msgs",
+        "//perception/apriltag_detector/detector_lib:tag_solver",
         "//basin/core/node_core",
         "//perception/apriltag_detector/detector_lib",
         "@rosdistro//cc:eigen",
